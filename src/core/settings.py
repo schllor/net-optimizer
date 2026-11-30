@@ -1,7 +1,7 @@
 """用户设置：JSON 持久化、默认值与原子写入。
 
 设置保存在数据目录下的 settings.json（与历史记录同一目录），
-读取时合并默认值，文件损坏或缺失都不会影响程序启动。
+读取时合并默认值并做类型校验；文件损坏或字段类型异常都不会影响启动。
 """
 
 import json
@@ -18,15 +18,23 @@ DEFAULTS = {
     "dns_rounds": 3,
     "history_limit": 20,
     "download_connections": 8,
+    "download_mirror": True,
     "animations": True,
     "native_api": True,
     "traffic_include_vpn": False,
     # 窗口 / 界面
     "window_geometry": "",
     "window_state": "",
+    "last_page": "home",
+    "appearance": "dark",          # dark / light / system
     "ui_density": "auto",          # auto / standard / compact
     "ui_font_scale": 100,          # 100 / 115 / 130（重启生效）
     "onboarded": False,
+    # 测速节点与流量
+    "speed_server_mode": "auto",   # auto / custom
+    "speed_server_url": "",        # LibreSpeed 根地址或 cli.json 地址
+    "speed_ignore_proxy": True,
+    "speed_data_cap_mb": 300,      # 单次测速总流量预算（100–2000MB）
     # 托盘 / 通知 / 更新（P2 接线，先保留默认值）
     "tray_enabled": True,
     "close_to_tray": False,
@@ -42,8 +50,62 @@ def default_path():
     return os.path.join(get_data_dir(), "settings.json")
 
 
+# ---------------------------------------------------------------- 类型校验
+def _coerce_bool(value, default):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on", "开", "是"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
+def _coerce_int(value, default, minimum=None, maximum=None):
+    if isinstance(value, bool):
+        value = int(value)
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None:
+        number = max(minimum, number)
+    if maximum is not None:
+        number = min(maximum, number)
+    return number
+
+
+def _coerce_float(value, default, minimum=None, maximum=None):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None:
+        number = max(minimum, number)
+    if maximum is not None:
+        number = min(maximum, number)
+    return number
+
+
+def _coerce_like(default, value):
+    """按默认值类型收拢用户值；无法转换时回退默认值。"""
+    if isinstance(default, bool):
+        return _coerce_bool(value, default)
+    if isinstance(default, int) and not isinstance(default, bool):
+        return _coerce_int(value, default)
+    if isinstance(default, float):
+        return _coerce_float(value, default)
+    if isinstance(default, str):
+        return value if isinstance(value, str) else default
+    return value if isinstance(value, type(default)) else default
+
+
 class Settings:
-    """带内存缓存的设置读写。"""
+    """带内存缓存与类型保护设置读写。"""
 
     def __init__(self, path=None):
         self.path = path or default_path()
@@ -63,7 +125,8 @@ class Settings:
                     if isinstance(stored, dict):
                         for key in DEFAULTS:
                             if key in stored:
-                                data[key] = stored[key]
+                                data[key] = _coerce_like(
+                                    DEFAULTS[key], stored[key])
             except (json.JSONDecodeError, OSError, ValueError):
                 pass
             self._data = data
@@ -73,6 +136,20 @@ class Settings:
         data = self._load()
         return data.get(key, DEFAULTS.get(key, default))
 
+    def get_int(self, key, default=None, minimum=None, maximum=None):
+        fallback = DEFAULTS.get(key, 0 if default is None else default)
+        return _coerce_int(self.get(key, fallback), fallback,
+                           minimum, maximum)
+
+    def get_float(self, key, default=None, minimum=None, maximum=None):
+        fallback = DEFAULTS.get(key, 0.0 if default is None else default)
+        return _coerce_float(self.get(key, fallback), fallback,
+                             minimum, maximum)
+
+    def get_bool(self, key, default=None):
+        fallback = bool(DEFAULTS.get(key, bool(default)))
+        return _coerce_bool(self.get(key, fallback), fallback)
+
     def as_dict(self):
         return dict(self._load())
 
@@ -80,7 +157,11 @@ class Settings:
         """合并写入设置并落盘，返回是否成功（失败原因见 last_error）。"""
         with self._lock:
             data = self._load()
-            data.update(values or {})
+            for key, value in (values or {}).items():
+                if key in DEFAULTS:
+                    data[key] = _coerce_like(DEFAULTS[key], value)
+                else:
+                    data[key] = value
             self._data = data
             tmp = f"{self.path}.{os.getpid()}.tmp"
             try:
@@ -108,4 +189,4 @@ class Settings:
 def apply_runtime(settings):
     """把需要立即生效的设置同步到运行环境。"""
     os.environ["NETHELPER_NATIVE"] = (
-        "1" if settings.get("native_api", True) else "0")
+        "1" if settings.get_bool("native_api", True) else "0")

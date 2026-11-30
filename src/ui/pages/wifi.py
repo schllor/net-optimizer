@@ -5,6 +5,7 @@
 """
 
 import os
+import time
 
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -19,7 +20,9 @@ from ui.kit import (
     mono, page_head, primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
-from ui.workers import WifiCheckWorker, WifiDiagWorker, WifiScanWorker
+from ui.workers import (
+    WifiCheckWorker, WifiDiagWorker, WifiScanWorker, worker_running,
+)
 
 _RADIO_LABELS = {
     "802.11ax": "Wi-Fi 6",
@@ -52,10 +55,11 @@ class _SignalArcs(QWidget):
         scale = min(self.width(), self.height()) / 120.0
         painter.scale(scale, scale)
         painter.setBrush(Qt.NoBrush)
+        ink = QColor(theme.resolve(theme.PAPER, theme.tone_of(self)))
         for radius, center_y, opacity in ((58.0, 90.0, 0.28),
                                           (38.0, 91.7, 0.55),
                                           (19.0, 94.9, 0.90)):
-            color = QColor(theme.PAPER)
+            color = QColor(ink)
             color.setAlphaF(opacity)
             pen = QPen(color, 6)
             pen.setCapStyle(Qt.RoundCap)
@@ -80,21 +84,25 @@ class _SignalBars(QWidget):
         self.setFixedSize(20, 12)
 
     def paintEvent(self, event):
+        tone = theme.on(self)
+        off = QColor(tone.fg)
+        off.setAlpha(33)
         painter = QPainter(self)
         for index, height in enumerate(self.HEIGHTS):
             if index < self._level:
-                color = QColor(theme.MINT if self._mint else theme.PAPER)
+                color = QColor(tone.ok if self._mint else tone.fg)
             else:
-                color = QColor(255, 255, 255, 33)
+                color = off
             painter.fillRect(QRectF(index * 5, 12 - height, 3, height), color)
         painter.end()
 
 
 def _badge(text, color=theme.TEXT_3, border=theme.LINE, bg=None):
     badge = QFrame()
+    badge.setObjectName("wifiBadge")
     badge.setStyleSheet(
-        f"QFrame {{ border: 1px solid {border}; border-radius: 4px;"
-        f" background-color: {bg or 'transparent'}; }}")
+        f"QFrame#wifiBadge {{ border: 1px solid {border};"
+        f" border-radius: 4px; background-color: {bg or 'transparent'}; }}")
     layout = hbox(0, (5, 3, 5, 3), badge)
     layout.addWidget(lbl(text, 9, color, 400, True, 0.5))
     return badge
@@ -210,10 +218,11 @@ class WifiPageMixin:
 
         # 弱信号 / 信道冲突预警条（点击跳转一键修复）
         self.wifi_warn_bar = QFrame()
+        self.wifi_warn_bar.setObjectName("wifiWarnBar")
         self.wifi_warn_bar.setCursor(Qt.PointingHandCursor)
         self.wifi_warn_bar.mousePressEvent = self._on_wifi_warn_click
         self.wifi_warn_bar.setStyleSheet(
-            f"QFrame {{ background-color: {theme.WARNING_LIGHT};"
+            f"QFrame#wifiWarnBar {{ background-color: {theme.WARNING_LIGHT};"
             f" border: 1px solid {theme.AMBER_LINE}; border-radius: 8px; }}")
         warn_layout = hbox(8, (12, 8, 12, 8), self.wifi_warn_bar)
         self.wifi_warn_label = lbl("", 10, theme.WARNING, 500)
@@ -258,7 +267,7 @@ class WifiPageMixin:
         # ---------------- 右列：频谱 + 干扰分析 + 建议 ----------------
         right = body.right
 
-        spec = Card(16, 0)
+        spec = Card(16, 0, tone=theme.INK)
         spec_head = hbox(12, (0, 0, 0, 0))
         spec_head.addWidget(lbl("5 GHz 信道占用", 11, theme.TEXT_MAIN, 600))
         spec_head.addStretch()
@@ -352,6 +361,89 @@ class WifiPageMixin:
 
         self._render_wifi_rows(())
         self._set_wifi_empty_state()
+        self._wifi_manual_at = 0.0
+        try:
+            self.state.snapshot_changed.connect(self._on_wifi_snapshot)
+        except Exception:
+            self.logger.exception("订阅网络快照失败")
+        QTimer.singleShot(0, self._hydrate_from_snapshot)
+
+    # ---------------------------------------------------------------- 快照
+    def _on_wifi_snapshot(self, snapshot):
+        """系统快照更新：没有更新的手动结果时，用快照填充当前 Wi-Fi 状态。"""
+        self._hydrate_from_snapshot(snapshot)
+
+    def _hydrate_from_snapshot(self, snapshot=None, force=False):
+        """用 NetworkSnapshot 显示当前连接，避免进页面就写「尚未检测」。"""
+        if snapshot is None:
+            snapshot = getattr(self.state, "snapshot", None)
+        if snapshot is None:
+            return False
+        manual_at = float(getattr(self, "_wifi_manual_at", 0.0) or 0.0)
+        captured = float(getattr(snapshot, "captured_at", 0.0) or 0.0)
+        if not force and manual_at and captured and captured <= manual_at:
+            return False
+
+        kind = str(getattr(snapshot, "kind", "") or "")
+        if kind == "wifi" and getattr(snapshot, "ssid", ""):
+            signal = getattr(snapshot, "signal_pct", None)
+            if isinstance(signal, (int, float)):
+                self.wifi_signal_value.setText(str(int(signal)))
+                level_text, level_key, _ = self.wifi_checker.get_signal_level(signal)
+                self.wifi_signal_level.setText(level_text)
+                self.wifi_signal_arc.set_signal(
+                    signal, theme.LEVEL_COLORS.get(level_key, theme.TEXT_MAIN))
+            else:
+                self.wifi_signal_value.setText("--")
+                self.wifi_signal_level.setText("已连接")
+                self.wifi_signal_arc.set_signal(0, theme.SUCCESS)
+            ssid = str(snapshot.ssid)
+            self.wifi_ssid_value.setText(ssid)
+            rx, tx = snapshot.rx_rate, snapshot.tx_rate
+            rates = []
+            if isinstance(rx, (int, float)):
+                rates.append(f"↓{rx:.0f} Mbps")
+            if isinstance(tx, (int, float)):
+                rates.append(f"↑{tx:.0f} Mbps")
+            self.wifi_link_meta.setText(" · ".join(rates) or "协商速率未知")
+            band = str(snapshot.band or "—")
+            channel = snapshot.channel
+            self.wifi_band_label.setText(
+                f"频段 {band}" if band != "—" else "频段 —")
+            self.wifi_channel_label.setText(
+                f"信道 {channel}" if channel else "信道 —")
+            radio = str(snapshot.radio_label or snapshot.radio or "")
+            self.wifi_radio_label.setText(radio or "—")
+            self.wifi_auth_label.setText("加密 —")
+            self._refresh_wifi_grid({
+                "signal_strength": signal,
+                "rx_rate": rx,
+                "tx_rate": tx,
+            })
+            self.wifi_diag_row.show()
+            self.wifi_advice_label.hide()
+            self.wifi_head.set_title(f"已连接 {ssid}")
+            self.wifi_head.set_desc(
+                "数据来自系统网络快照；详情请点击「检测 Wi-Fi」。")
+            return True
+
+        if kind == "ethernet":
+            self.wifi_signal_value.setText("--")
+            self.wifi_signal_level.setText("有线")
+            self.wifi_ssid_value.setText("未连接 Wi-Fi")
+            self.wifi_link_meta.setText("当前使用有线网络")
+            self.wifi_signal_arc.set_signal(0, theme.TEXT_3)
+            self.wifi_head.set_title("当前使用有线网络")
+            self.wifi_head.set_desc(
+                "电脑通过网线连接；如需查看 Wi-Fi，请确认无线网卡已连接到网络。")
+            return True
+
+        if kind == "none":
+            self._set_wifi_empty_state()
+            self.wifi_ssid_value.setText("未连接")
+            self.wifi_head.set_title("未检测到网络连接")
+            return True
+        return False
 
     # ---------------------------------------------------------------- 视图
     def _refresh_wifi_grid(self, info):
@@ -400,15 +492,15 @@ class WifiPageMixin:
         layout.addWidget(value_label)
         return row
 
-    def _render_wifi_rows(self, rows):
+    def _render_wifi_rows(self, rows, empty_text=None):
         while self.wifi_rows_layout.count():
             item = self.wifi_rows_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
         if not rows:
-            hint = lbl("尚未扫描。点击「扫描附近网络」查看邻近 Wi-Fi。",
-                       10, theme.TEXT_3, wrap=True, align=Qt.AlignCenter)
+            text = empty_text or "尚未扫描。点击「扫描附近网络」查看邻近 Wi-Fi。"
+            hint = lbl(text, 10, theme.TEXT_3, wrap=True, align=Qt.AlignCenter)
             hint.setContentsMargins(0, 24, 0, 24)
             self.wifi_rows_layout.addWidget(hint)
             self.wifi_rows_layout.addStretch()
@@ -449,26 +541,50 @@ class WifiPageMixin:
     # ---------------------------------------------------------------- 扫描
     def _start_wifi_scan(self):
         """扫描附近 Wi-Fi（后台线程，避免 netsh 阻塞界面）"""
+        if worker_running(getattr(self, "_wifi_scan_worker", None)):
+            self._set_status("附近网络扫描正在进行中", "warn")
+            return
         self.wifi_scan_btn.setEnabled(False)
+        self.wifi_btn.setEnabled(False)
         self.wifi_scan_btn.setText("扫描中…")
+        self.wifi_nearby_label.hide()
+        self.wifi_channel_advice_label.hide()
         self._set_status("正在扫描附近 Wi-Fi...")
         self._wifi_scan_worker = WifiScanWorker()
         self._wifi_scan_worker.done.connect(self._on_wifi_scan_finished)
         self._start_worker(self._wifi_scan_worker)
 
     def _on_wifi_scan_finished(self, result):
+        worker = getattr(self, "_wifi_scan_worker", None)
+        cancelled = bool(getattr(worker, "was_cancelled", False))
+        self._wifi_scan_worker = None
         self.wifi_scan_btn.setEnabled(True)
+        self.wifi_btn.setEnabled(True)
         self.wifi_scan_btn.setText("扫描附近网络")
+        if cancelled:
+            self.wifi_nearby_note.setText("已取消")
+            self._set_status("附近网络扫描已取消", "warn")
+            return
         if not isinstance(result, dict) or not result.get("success"):
             error = result.get("error") if isinstance(result, dict) else "扫描失败"
-            self._render_wifi_rows(())
+            self._render_wifi_rows((), "扫描失败，请稍后重试。")
             self.wifi_nearby_note.setText("扫描失败")
             self.wifi_nearby_label.setText(error or "扫描失败")
             self.wifi_nearby_label.setStyleSheet(
                 f"color: {theme.ERROR}; background: transparent;")
             self.wifi_nearby_label.show()
             self.wifi_channel_advice_label.setText("")
-            self._set_status("附近网络扫描未完成")
+            self.wifi_spec_5g.set_values([])
+            self.wifi_spec_24.set_values([])
+            for name in ("2.4 GHz 邻居", "5 GHz 邻居", "同信道强干扰"):
+                if name in self._wifi_inter_labels:
+                    self._wifi_inter_labels[name].setText("—")
+            self._refresh_wifi_recommend([])
+            self.wifi_recommend_action.setEnabled(False)
+            self.wifi_spec_hint.show()
+            self._set_status(
+                f"附近网络扫描失败：{error or '未知错误'}", "error", 6000)
+            self._notify(f"扫描失败：{error or '未知错误'}", "error")
             return
 
         networks = result.get("networks") or []
@@ -489,7 +605,8 @@ class WifiPageMixin:
                 "router" if net.get("connected") else "wifi",
                 bool(net.get("connected")),
             ))
-        self._render_wifi_rows(rows)
+        self._render_wifi_rows(
+            rows, "附近未发现 Wi-Fi 网络。可尝试靠近路由器后重新扫描。")
         self.wifi_nearby_note.setText(f"{len(networks)} FOUND")
         self.wifi_nearby_label.setText(
             "\n".join(
@@ -508,10 +625,10 @@ class WifiPageMixin:
         self._refresh_wifi_interference(networks)
         self._refresh_wifi_recommend(advice)
         self.wifi_spec_hint.hide()
-        self.wifi_recommend_action.setEnabled(True)
+        self.wifi_recommend_action.setEnabled(bool(networks))
         self.wifi_head.set_desc(
             f"扫描到 {len(networks)} 个邻近网络；以下信道数据来自本次扫描。")
-        self._set_status(f"扫描完成：发现 {len(networks)} 个网络")
+        self._set_status(f"扫描完成：发现 {len(networks)} 个网络", "ok")
         self._notify(f"扫描完成：{len(networks)} 个网络", "ok")
 
     def _refresh_wifi_spectrum(self, networks):
@@ -579,48 +696,89 @@ class WifiPageMixin:
 
     # ---------------------------------------------------------------- 检测
     def _start_wifi_check(self):
+        if worker_running(getattr(self, "_wifi_check_worker", None)):
+            self._set_status("Wi-Fi 检测正在进行中", "warn")
+            return
         self.logger.info("开始Wi-Fi检测")
         self.wifi_btn.setEnabled(False)
+        self.wifi_scan_btn.setEnabled(False)
         self.wifi_btn.setText("检测中…")
+        self.wifi_advice_label.hide()
+        self.wifi_warn_bar.hide()
         self._set_status("正在检测Wi-Fi...")
-        self.worker = WifiCheckWorker()
-        self.worker.done.connect(self._on_wifi_finished)
-        self._start_worker(self.worker)
+        self._wifi_check_worker = WifiCheckWorker()
+        self._wifi_check_worker.done.connect(self._on_wifi_finished)
+        self._start_worker(self._wifi_check_worker)
 
     def _on_wifi_finished(self, info):
+        worker = getattr(self, "_wifi_check_worker", None)
+        self.wifi_scan_btn.setEnabled(True)
+        cancelled = bool(getattr(worker, "was_cancelled", False))
         try:
+            if cancelled:
+                self.wifi_btn.setEnabled(True)
+                self.wifi_btn.setText("检测 Wi-Fi")
+                self._set_status("Wi-Fi 检测已取消", "warn")
+                return
             self._on_wifi_finished_impl(info)
         except Exception:
             self.logger.exception("Wi-Fi检测结果处理出现异常")
             self.wifi_btn.setEnabled(True)
             self.wifi_btn.setText("检测 Wi-Fi")
-            self._set_wifi_empty_state()
+            self._hydrate_from_snapshot()
             self.wifi_advice_label.setText(
                 "检测遇到问题，请点击重新检测；若持续异常，请检查网络适配器是否正常")
-            self._set_status("Wi-Fi检测完成（出现异常）")
+            self.wifi_advice_label.show()
+            self._set_status("Wi-Fi检测完成（出现异常）", "error")
+        finally:
+            self._wifi_check_worker = None
 
     def _on_wifi_finished_impl(self, info):
         self.wifi_btn.setEnabled(True)
+        self.wifi_scan_btn.setEnabled(True)
         self.wifi_btn.setText("检测 Wi-Fi")
 
         if info is None or not isinstance(info, dict):
+            worker = getattr(self, "_wifi_check_worker", None)
+            detail = str(getattr(worker, "error_message", "") or "")
             info = {"success": False, "connected": False,
-                    "error": "未获取到Wi-Fi信息，请确认已安装无线网卡"}
+                    "error": f"检测失败：{detail}" if detail
+                    else "未获取到Wi-Fi信息，请确认已安装无线网卡"}
 
-        if not info.get("success") or not info.get("connected"):
+        if not info.get("success", True):
+            # 检测失败不等于「未连接」：先按系统快照展示，再提示失败原因
+            self._hydrate_from_snapshot(force=True)
+            error_msg = info.get("error") or "未能读取到 Wi-Fi 信息"
+            self.wifi_advice_label.setText(error_msg)
+            self.wifi_advice_label.show()
+            self.wifi_diag_row.show()
+            self.wifi_head.set_title("Wi-Fi 检测失败")
+            self.wifi_head.set_desc(error_msg)
+            self._set_status(f"Wi-Fi 检测失败：{error_msg}", "error", 5000)
+            self._notify("Wi-Fi 检测失败，已保留系统显示的连接状态", "warn")
+            return
+
+        if not info.get("connected"):
             self._set_wifi_empty_state()
             self.wifi_signal_value.setText("--")
             self.wifi_signal_level.setText("未连接")
             self.wifi_signal_arc.set_signal(0, theme.ERROR)
             self.wifi_ssid_value.setText("未连接 Wi-Fi")
-            self.wifi_link_meta.setText("--")
-            self.wifi_channel_label.setText("信道 —")
+            snapshot = getattr(self.state, "snapshot", None)
+            if snapshot is not None and getattr(snapshot, "kind", "") == "ethernet":
+                self.wifi_link_meta.setText("当前使用有线网络")
+                extra = "当前通过有线网络上网；未检测到 Wi-Fi 连接。"
+            else:
+                self.wifi_link_meta.setText("--")
+                extra = ""
             error_msg = info.get("error") or "未连接到Wi-Fi网络：请连接Wi-Fi后重新检测"
-            self.wifi_advice_label.setText(error_msg)
+            self.wifi_advice_label.setText(
+                error_msg + (("；" + extra) if extra else ""))
             self.wifi_advice_label.show()
             self.wifi_diag_row.show()
             self.wifi_head.set_title("当前没有连接 Wi-Fi")
             self.wifi_head.set_desc(error_msg)
+            self._wifi_manual_at = time.time()
             self._set_status("Wi-Fi检测完成（未连接）")
             return
 
@@ -670,8 +828,9 @@ class WifiPageMixin:
         self.wifi_advice_label.setText("\n".join(advice_list))
         self.wifi_advice_label.show()
         self._update_wifi_warning(info, fallback, advice_list)
-        self.wifi_diag_row.hide()
+        self.wifi_diag_row.show()
         self.wifi_diag_btn.setText("复制诊断信息")
+        self._wifi_manual_at = time.time()
         self.wifi_head.set_title(f"已连接 {ssid}")
         self.wifi_head.set_desc(
             "信号与协商速率来自 Windows WlanAPI；信道建议请使用「扫描附近网络」。")
@@ -680,10 +839,9 @@ class WifiPageMixin:
             self._notify("Wi-Fi 检测完成", "ok")
         except Exception:
             pass
-        try:
-            self.state.publish("wifi", info)
-        except Exception:
-            self.cache.save_result("wifi", info)
+        # AppState.publish 内部处理写盘失败并发出 save_failed 信号，
+        # 这里不再二次兜底，避免重复写盘与静默吞错。
+        self.state.publish("wifi", info)
 
     def _on_wifi_warn_click(self, event):
         self._switch_page("repair")
@@ -707,6 +865,9 @@ class WifiPageMixin:
 
     # ---------------------------------------------------------------- 诊断导出
     def _start_wifi_diag(self, export=False):
+        if worker_running(getattr(self, "_wifi_diag_worker", None)):
+            self._set_status("正在收集诊断信息，请稍候", "warn")
+            return
         self._wifi_diag_export = bool(export)
         self.wifi_diag_btn.setEnabled(False)
         self.wifi_export_btn.setEnabled(False)
@@ -719,11 +880,13 @@ class WifiPageMixin:
 
     def _on_wifi_diag_done(self, diag):
         export = getattr(self, "_wifi_diag_export", False)
+        self._wifi_diag_worker = None
         self.wifi_diag_btn.setEnabled(True)
         self.wifi_export_btn.setEnabled(True)
         self.wifi_diag_btn.setText("复制诊断信息")
         if not diag:
-            self._set_status("收集诊断信息失败，请重试")
+            self._set_status("收集诊断信息失败，请重试", "error", 5000)
+            self._notify("收集诊断信息失败，请重试", "error")
             return
 
         self._last_wifi_diag = diag
@@ -770,6 +933,7 @@ class WifiPageMixin:
         )
         saved = self._export_report_dialog(doc)
         if saved:
-            self.wifi_diag_btn.setText("已导出报告")
+            self.wifi_export_btn.setText("已导出")
             self._notify("Wi-Fi 诊断报告已导出", "ok")
-            QTimer.singleShot(2500, lambda: self.wifi_diag_btn.setText("复制诊断信息"))
+            QTimer.singleShot(
+                2500, lambda: self.wifi_export_btn.setText("导出诊断报告"))

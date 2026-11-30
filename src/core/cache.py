@@ -11,7 +11,7 @@
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from core.paths import get_cache_dir
 
@@ -27,6 +27,7 @@ class CacheManager:
         self.cache_file = os.path.join(self.cache_dir, "history.json")
         self._lock = threading.RLock()
         self._aliases = None
+        self._history_cache = None   # (mtime_ns, size, 原始 JSON 文本)
         self.last_error = ""
         self.max_records = int(max_records)
         self._ensure_dir()
@@ -38,20 +39,48 @@ class CacheManager:
     def _default_history(self):
         return {key: [] for key in _HISTORY_CATEGORIES}
 
+    @staticmethod
+    def _parse_history_text(text):
+        data = None
+        try:
+            data = json.loads(text) if text else None
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        result = {key: [] for key in _HISTORY_CATEGORIES}
+        if isinstance(data, dict):
+            for key, records in data.items():
+                if not isinstance(records, list):
+                    records = []
+                result[key] = [item for item in records
+                               if isinstance(item, dict)]
+        return result
+
     def _load_all(self):
-        """读取全部缓存数据（文件缺失/损坏时返回空结构）"""
+        """读取全部缓存数据（文件缺失/损坏/字段类型异常时都不会抛错）。
+
+        以 (mtime, size) 校验的内存文本缓存避免历史页/首页频繁重读磁盘；
+        每次仍重新 ``json.loads``，调用方修改返回值不会污染缓存。
+        """
         with self._lock:
             try:
-                if os.path.exists(self.cache_file):
-                    with open(self.cache_file, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    if isinstance(data, dict):
-                        for key in _HISTORY_CATEGORIES:
-                            data.setdefault(key, [])
-                        return data
-            except (json.JSONDecodeError, IOError, OSError):
-                pass
-            return self._default_history()
+                stat = os.stat(self.cache_file)
+                key = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                key = None
+
+            cached = self._history_cache
+            if key is not None and cached is not None and cached[0] == key:
+                return self._parse_history_text(cached[1])
+
+            text = None
+            try:
+                with open(self.cache_file, "r", encoding="utf-8") as f:
+                    text = f.read()
+            except (IOError, OSError):
+                text = None
+            if text is not None:
+                self._history_cache = (key, text)
+            return self._parse_history_text(text)
 
     def _write_json(self, path, data):
         """原子写入 JSON：先写临时文件，再一次性替换，避免文件损坏。返回是否成功。"""
@@ -73,24 +102,29 @@ class CacheManager:
 
     def _save_all(self, data):
         """保存全部缓存数据，返回是否成功"""
-        return self._write_json(self.cache_file, data)
+        ok = self._write_json(self.cache_file, data)
+        if ok:
+            self._history_cache = None
+        return ok
 
     def save_result(self, category, result):
         """保存一条操作记录，返回是否成功（失败原因见 last_error）。"""
         with self._lock:
             data = self._load_all()
-            if category not in data:
-                data[category] = []
+            records = data.get(category)
+            if not isinstance(records, list):
+                records = []
+                data[category] = records
 
             entry = {
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "result": self._serialize(result),
             }
-            data[category].append(entry)
+            records.append(entry)
 
             limit = max(1, int(self.max_records))
-            if len(data[category]) > limit:
-                data[category] = data[category][-limit:]
+            if len(records) > limit:
+                data[category] = records[-limit:]
 
             return self._save_all(data)
 
@@ -103,7 +137,7 @@ class CacheManager:
         return self._load_all()
 
     def clear_history(self, category=None):
-        """清除历史记录"""
+        """清除历史记录，返回是否成功写入。"""
         with self._lock:
             if category:
                 data = self._load_all()
@@ -111,7 +145,43 @@ class CacheManager:
                     data[category] = []
             else:
                 data = self._default_history()
-            self._save_all(data)
+            return self._save_all(data)
+
+    def prune_by_days(self, days):
+        """删除早于指定天数的历史记录；days<=0 表示不按时间清理。
+
+        返回被删除的条数；写盘失败时返回 -1。
+        """
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            days = 0
+        if days <= 0:
+            return 0
+        cutoff = datetime.now() - timedelta(days=days)
+        removed = 0
+        with self._lock:
+            data = self._load_all()
+            for key, records in data.items():
+                if not isinstance(records, list):
+                    continue
+                kept = []
+                for record in records:
+                    try:
+                        stamp = datetime.strptime(
+                            str(record.get("timestamp", "")),
+                            "%Y-%m-%d %H:%M:%S")
+                    except (TypeError, ValueError, AttributeError):
+                        kept.append(record)
+                        continue
+                    if stamp >= cutoff:
+                        kept.append(record)
+                    else:
+                        removed += 1
+                data[key] = kept
+            if not removed:
+                return 0
+            return removed if self._save_all(data) else -1
 
     def _serialize(self, obj):
         """将对象序列化为可JSON存储的格式"""
@@ -149,8 +219,8 @@ class CacheManager:
             return aliases
 
     def _save_aliases(self, aliases):
-        """保存全部设备自定义名称"""
-        self._write_json(self._alias_file(), aliases)
+        """保存全部设备自定义名称，返回是否成功。"""
+        return self._write_json(self._alias_file(), aliases)
 
     def get_device_alias(self, mac):
         """获取某设备的自定义名称；未设置返回空串"""
@@ -161,18 +231,26 @@ class CacheManager:
             return self._load_aliases().get(mac, "")
 
     def save_device_alias(self, mac, name):
-        """保存/删除设备自定义名称（name 为空则清除）"""
+        """保存/删除设备自定义名称（name 为空则清除），返回是否落盘成功。"""
         mac = (mac or "").strip().lower()
         if not mac:
-            return
+            return False
         with self._lock:
             aliases = self._load_aliases()
             name = (name or "").strip()
+            previous = aliases.get(mac)
             if name:
                 aliases[mac] = name
             else:
                 aliases.pop(mac, None)
-            self._save_aliases(aliases)
+            if self._save_aliases(aliases):
+                return True
+            # 写盘失败：回滚内存，避免界面显示一个重启后会丢失的名字
+            if previous is None:
+                aliases.pop(mac, None)
+            else:
+                aliases[mac] = previous
+            return False
 
     def get_all_device_aliases(self):
         """获取全部设备自定义名称（返回副本，避免外部误改内存缓存）"""

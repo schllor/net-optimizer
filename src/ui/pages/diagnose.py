@@ -6,7 +6,7 @@ import platform
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QProgressBar, QSizePolicy,
+    QApplication, QFrame, QHBoxLayout, QLabel, QSizePolicy,
     QWidget,
 )
 
@@ -18,7 +18,7 @@ from ui.kit import (
     primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
-from ui.workers import DiagnosticWorker
+from ui.workers import DiagnosticWorker, worker_running
 
 # 与 core.diagnostic.run_all_tests 的检测清单保持一致
 _DIAG_NAMES = (
@@ -64,10 +64,11 @@ class _CheckIcon(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        tone = theme.on(self)
         styles = {
-            "ok": (theme.MINT, theme.MINT_LINE, "#0f8bffd1", "check"),
-            "warning": (theme.AMBER, theme.AMBER_LINE, "#0dffc46b", "alert"),
-            "error": (theme.ERROR, "#3fff8f8f", "#0fff8f8f", "x"),
+            "ok": (tone.ok, tone.ok_line, tone.ok_bg, "check"),
+            "warning": (tone.warn, tone.warn_line, tone.warn_bg, "alert"),
+            "error": (tone.err, tone.err_line, tone.err_bg, "x"),
         }
         rect = QRectF(0.5, 0.5, 23, 23)
         if self._state in styles:
@@ -103,16 +104,27 @@ class _ScanLine(QWidget):
         super().__init__(parent)
         self._phase = 0.0
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._active = False
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
+
+    def set_active(self, active):
+        """只在诊断进行时跑 25fps 动画，空闲页面不持续重绘。"""
+        self._active = bool(active)
+        if self._active and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+            self.update()
 
     def _tick(self):
         self._phase = (self._phase + 40 / 2800.0) % 1.0
         self.update()
 
     def showEvent(self, event):
-        self._timer.start()
+        if self._active:
+            self._timer.start()
         super().showEvent(event)
 
     def hideEvent(self, event):
@@ -144,6 +156,9 @@ class _ScanCard(Card):
         self._scan = _ScanLine(self)
         self._scan.resize(self.width(), self.height())
         self._scan.show()
+
+    def set_active(self, active):
+        self._scan.set_active(active)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -218,7 +233,7 @@ class DiagnosePageMixin:
             [self.diag_stop_btn, self.diag_btn])
         layout.addWidget(self.diag_head)
 
-        body = ResponsiveColumns(left_stretch=135, right_stretch=100)
+        body = ResponsiveColumns(left_stretch=105, right_stretch=130)
         layout.addWidget(body, 1)
 
         # ---------------- 左列：检查项 ----------------
@@ -233,18 +248,6 @@ class DiagnosePageMixin:
         head.addWidget(self.diag_note)
         check_card.add_layout(head)
 
-        self.diag_progress = QProgressBar()
-        self.diag_progress.setFixedHeight(4)
-        self.diag_progress.setTextVisible(False)
-        self.diag_progress.setRange(0, 100)
-        self.diag_progress.setValue(0)
-        self.diag_progress.setStyleSheet(
-            "QProgressBar { background-color: #14ffffff; border: none;"
-            " border-radius: 2px; }"
-            "QProgressBar::chunk { background-color: #f3f4f6;"
-            " border-radius: 2px; }")
-        check_card.add(self.diag_progress)
-
         self.diag_progress_label = mono("", 9, theme.TEXT_3)
         self.diag_progress_label.setContentsMargins(0, 4, 0, 0)
         self.diag_progress_label.setFixedHeight(18)
@@ -254,8 +257,14 @@ class DiagnosePageMixin:
         self._diag_steps_layout = vbox(0, (0, 6, 0, 0), rows_wrap)
         check_card.add(rows_wrap, 1)
 
-        foot = QWidget()
-        foot_layout = vbox(0, (0, 11, 0, 0), foot)
+        foot = QFrame()
+        foot.setObjectName("diagLogStrip")
+        theme.mark_tone(foot, theme.INK)
+        foot.setStyleSheet(
+            "QFrame#diagLogStrip { background-color: " + theme.BG_CARD + ";"
+            f" border: 1px solid {theme.LINE_STRONG};"
+            " border-radius: 9px; }")
+        foot_layout = vbox(0, (12, 11, 12, 11), foot)
         log_head = hbox(8, (0, 0, 0, 7))
         log_head.addWidget(lbl("检测日志", 9, theme.TEXT_3, 400, True, 1.0))
         log_head.addStretch()
@@ -267,13 +276,13 @@ class DiagnosePageMixin:
                                  9, theme.TEXT_3, wrap=True)
         self._diag_log_layout.addWidget(self.diag_log_hint)
         foot_layout.addLayout(self._diag_log_layout)
-        check_card.body.addWidget(hline())
+        check_card.body.addSpacing(11)
         check_card.add(foot)
 
         # ---------------- 右列：得分 + 结论 ----------------
         right = body.right
 
-        score_card = Card(16, 0)
+        score_card = Card(16, 0, tone=theme.INK)
         self.diag_summary_card = score_card
         score_row = hbox(18, (0, 0, 0, 0))
         self.diag_score_ring = ScoreRing(112, 0, "SCORE", score_size=34,
@@ -353,6 +362,7 @@ class DiagnosePageMixin:
         self.diag_export_btn.setSizePolicy(QSizePolicy.Expanding,
                                            QSizePolicy.Fixed)
         self.diag_export_btn.clicked.connect(self._export_diagnostic_report)
+        self.diag_export_btn.setEnabled(False)
         actions.addWidget(self.diag_export_btn, 1)
 
         self.diag_fix_btn = primary_button("一键修复")
@@ -402,15 +412,21 @@ class DiagnosePageMixin:
 
     def _start_diagnose(self):
         """开始诊断"""
+        if worker_running(getattr(self, "_diag_worker", None)):
+            self._set_status("诊断正在进行中，请稍候", "warn")
+            return
         self.logger.info("开始一键诊断")
+        self.diagnostic.results = []
+        self.diag_export_btn.setEnabled(False)
         self.diag_btn.setEnabled(False)
         self.diag_btn.setText("诊断中...")
         self.diag_stop_btn.setEnabled(True)
-        self.diag_progress.show()
-        self.diag_progress.setValue(0)
         self.diag_progress_label.show()
         self.diag_progress_label.setText("准备扫描…")
         self.diag_note.setText(f"0 / {len(_DIAG_NAMES)}")
+        check_card = getattr(self, "diag_check_card", None)
+        if check_card is not None:
+            check_card.set_active(True)
         self._diag_started_at = datetime.datetime.now()
         self._diag_log_lines = 0
         self._clear_diag_log()
@@ -441,11 +457,11 @@ class DiagnosePageMixin:
 
         self._set_status("正在进行网络诊断...")
 
-        self.worker = DiagnosticWorker()
-        self.worker.progress.connect(self._on_diag_progress)
-        self.worker.item_done.connect(self._on_diag_item_done)
-        self.worker.done.connect(self._on_diag_finished)
-        self._start_worker(self.worker)
+        self._diag_worker = DiagnosticWorker()
+        self._diag_worker.progress.connect(self._on_diag_progress)
+        self._diag_worker.item_done.connect(self._on_diag_item_done)
+        self._diag_worker.done.connect(self._on_diag_finished)
+        self._start_worker(self._diag_worker)
 
     # ---------------------------------------------------------------- 日志 / 结论
     def _clear_diag_log(self):
@@ -537,6 +553,7 @@ class DiagnosePageMixin:
             advice = []
         if not advice:
             self.diag_recommend_label.setText("无额外建议。")
+            self.diag_recommend_label.setToolTip("")
             return
         first = advice[0]
         text = f"建议：{first.get('title', '')}"
@@ -544,8 +561,11 @@ class DiagnosePageMixin:
         if detail:
             text += f" · {detail}"
         if len(advice) > 1:
-            text += f"（另有 {len(advice) - 1} 条建议）"
+            text += f"（另有 {len(advice) - 1} 条建议，悬浮查看）"
         self.diag_recommend_label.setText(text)
+        self.diag_recommend_label.setToolTip("\n".join(
+            f"{item.get('title', '')}：{item.get('detail', '')}".strip("：")
+            for item in advice))
 
     def _start_scoped_repair(self):
         """只修复本次诊断发现的问题，修复后自动复检。"""
@@ -562,13 +582,13 @@ class DiagnosePageMixin:
         self._start_repair()
 
     def _stop_diagnose(self):
-        """请求停止当前诊断。"""
-        worker = getattr(self, "worker", None)
-        if worker is not None and worker.isRunning():
+        """请求停止当前诊断（只作用于本页任务）。"""
+        worker = getattr(self, "_diag_worker", None)
+        if worker_running(worker):
             worker.cancel()
             self.diag_stop_btn.setEnabled(False)
             self.diag_progress_label.setText("正在停止…")
-            self._set_status("正在停止诊断…")
+            self._set_status("正在停止诊断…", "warn")
 
     def _on_diag_item_done(self, result):
         """诊断某项完成：点亮对应检查行并回填结果。"""
@@ -592,29 +612,53 @@ class DiagnosePageMixin:
         self._append_diag_log(name, result.get("message", ""), status)
 
     def _on_diag_progress(self, percent, item_name):
-        """诊断进度更新"""
-        self.diag_progress.setValue(percent)
+        """诊断进度更新（进度条统一由顶部彗星条呈现）"""
         self.diag_progress_label.setText(
-            f"正在检测: {item_name} ({percent}%)")
+            f"正在检测：{item_name} ({percent}%)")
 
     def _on_diag_finished(self, results):
-        """诊断完成（结果为空表示任务失败或被取消）"""
+        """诊断完成（区分成功 / 取消 / 失败，避免残留进行中状态）"""
         self.diag_btn.setEnabled(True)
         self.diag_btn.setText("重新诊断")
         self.diag_stop_btn.setEnabled(False)
         self.diag_progress_label.hide()
+        check_card = getattr(self, "diag_check_card", None)
+        if check_card is not None:
+            check_card.set_active(False)
 
-        if not results:
-            self.diag_progress.setValue(0)
-            self.diag_note.setText(f"0 / {len(_DIAG_NAMES)}")
-            self.diag_verdict.setText("诊断未完成")
-            self.diag_summary_text.setText("诊断未完成，请重新开始扫描。")
+        worker = getattr(self, "_diag_worker", None)
+        cancelled = bool(getattr(worker, "was_cancelled", False))
+        error = str(getattr(worker, "error_message", "") or "")
+        self._diag_worker = None
+
+        if cancelled or not results:
+            count = len(results or []) if isinstance(results, (list, tuple)) else 0
+            self.diag_note.setText(f"{count} / {len(_DIAG_NAMES)}")
+            self.diag_result_pill.set_tone("warn" if cancelled else "error")
+            self.diag_result_pill.setText("已取消" if cancelled else "诊断失败")
+            self.diag_verdict.setText("诊断已取消" if cancelled else "诊断失败")
+            if cancelled:
+                summary = "已停止扫描，本次结果不会写入历史。"
+            else:
+                summary = f"本次诊断没有完成：{error or '未知错误'}"
+            self.diag_summary_text.setText(summary)
+            self.diag_summary_text.setStyleSheet(
+                f"color: {theme.TEXT_3}; background: transparent;")
+            self.diag_recommend_label.setText(
+                "可以重新开始诊断。" if cancelled
+                else "请检查网络后重试；如持续失败，可打开日志查看详情。")
+            self.diag_recommend_label.setToolTip(summary)
             self.diag_head.set_title("这次没有完成体检。")
-            self.diag_head.set_desc("可能是网络波动或任务被取消，可以再试一次。")
-            self._set_status("诊断未完成，请重试")
+            self.diag_head.set_desc(summary)
+            self.diag_export_btn.setEnabled(False)
+            self.diag_copy_btn.hide()
+            self._set_status(
+                "诊断已取消" if cancelled else f"诊断失败：{error or '未知错误'}",
+                "warn" if cancelled else "error", 6000)
+            if not cancelled:
+                self._notify(f"诊断失败：{error or '未知错误'}", "error")
             return
 
-        self.diag_progress.setValue(100)
         self.diag_note.setText(
             f"{len(results)} / {len(_DIAG_NAMES)}")
         self.diagnostic.results = results
@@ -640,6 +684,7 @@ class DiagnosePageMixin:
         ok_count = sum(1 for item in results if item.get("status") == "ok")
         issues = len(results) - ok_count
         self.diag_score_ring.set_score(round(ok_count / len(results) * 100))
+        self.diag_result_pill.set_tone("ok" if not issues else "warn")
         self.diag_result_pill.setText(
             f"{issues} 项可优化" if issues else "全部通过")
         try:
@@ -661,7 +706,9 @@ class DiagnosePageMixin:
         for result in results:
             self._add_diag_result_item(result)
 
-        self._set_status("诊断完成")
+        self._set_status(
+            "诊断完成" if status == "ok" else "诊断完成，发现可优化项",
+            "ok" if status == "ok" else "warn")
         try:
             self._notify("诊断完成", "ok" if status == "ok" else "warn")
         except Exception:
@@ -669,10 +716,10 @@ class DiagnosePageMixin:
 
         self.diag_copy_btn.show()
         self.diag_export_btn.show()
-        try:
-            self.state.publish("diagnostic", results)
-        except Exception:
-            self.cache.save_result("diagnostic", results)
+        self.diag_export_btn.setEnabled(True)
+        # AppState.publish 内部处理写盘失败并发出 save_failed 信号，
+        # 这里不再二次兜底，避免重复写盘与静默吞错。
+        self.state.publish("diagnostic", results)
         self._refresh_home_score()
 
     # ---------------------------------------------------------------- 报告
@@ -706,14 +753,21 @@ class DiagnosePageMixin:
         """把当前诊断结果导出为 Markdown/JSON/TXT 报告。"""
         results = self.diagnostic.results if self.diagnostic else []
         if not results:
+            self._set_status("请先完成一次诊断", "warn")
+            self._notify("暂无可导出的诊断结果", "warn")
             return
         from core.report import ReportDoc, ReportSection
 
         summary, _ = self.diagnostic.get_summary()
-        sections = [
-            ReportSection(item.get("name", ""), [item.get("message", "")])
-            for item in results
-        ]
+        sections = []
+        for item in results:
+            lines = [str(item.get("message", ""))]
+            data = item.get("data")
+            if isinstance(data, dict) and data:
+                lines.append("测量数据：")
+                for key, value in data.items():
+                    lines.append(f"- {key}：{value}")
+            sections.append(ReportSection(item.get("name", ""), lines))
         doc = ReportDoc(
             kind="diagnostic",
             title="网络诊断报告",
@@ -735,9 +789,10 @@ class DiagnosePageMixin:
     def _add_diag_result_item(self, result):
         """添加诊断结果项（详细结果容器，界面由检查行呈现）"""
         item_frame = QFrame()
+        item_frame.setObjectName("diagResultItem")
         item_frame.setStyleSheet(
-            f"QFrame {{ background-color: {theme.BG_RAISED};"
-            " border-radius: 6px; padding: 10px; }")
+            f"QFrame#diagResultItem {{ background-color:"
+            f" {theme.BG_RAISED}; border-radius: 6px; padding: 10px; }}")
         item_layout = QHBoxLayout(item_frame)
         item_layout.setContentsMargins(15, 10, 15, 10)
         item_layout.setSpacing(15)

@@ -125,8 +125,19 @@ def export(doc, path=None, fmt=None):
     return path
 
 
+_CATEGORY_TITLES = {
+    "diagnostic": "网络诊断",
+    "repair": "网络修复",
+    "speed": "网速测试",
+    "dns": "DNS 优化",
+    "wifi": "Wi-Fi 检测",
+    "download": "下载记录",
+}
+
+
 def from_history(category, record):
     """把一条历史记录转换成可导出的报告（结果按 JSON 展开）。"""
+    title = _CATEGORY_TITLES.get(category, str(category))
     result = record.get("result")
     if isinstance(result, (dict, list)):
         body = json.dumps(result, ensure_ascii=False, indent=2).splitlines()
@@ -134,9 +145,9 @@ def from_history(category, record):
         body = [str(result)]
     return ReportDoc(
         kind=category,
-        title=f"{category} 记录",
+        title=f"{title}记录",
         created_at=record.get("timestamp", ""),
-        summary="历史记录详情",
+        summary=f"{title}历史记录详情",
         sections=[ReportSection("结果", body)],
-        meta={"记录类型": category},
+        meta={"记录类型": title},
     )

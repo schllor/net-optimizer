@@ -20,6 +20,8 @@ class AppState(QObject):
 
     snapshot_changed = Signal(object)
     result_published = Signal(str, object)
+    results_cleared = Signal()
+    save_failed = Signal(str)
     traffic_changed = Signal(float, float)
     online_changed = Signal(bool)
 
@@ -39,10 +41,16 @@ class AppState(QObject):
             data = self.cache.get_all_history() or {}
         except Exception:
             data = {}
+        if not isinstance(data, dict):
+            data = {}
         for key in CATEGORIES:
             records = data.get(key) or []
-            if records:
-                self._latest[key] = records[-1].get("result")
+            if not isinstance(records, (list, tuple)):
+                continue
+            for record in reversed(records):
+                if isinstance(record, dict) and "result" in record:
+                    self._latest[key] = record.get("result")
+                    break
 
     # ---------------------------------------------------------------- 结果
     @property
@@ -53,18 +61,31 @@ class AppState(QObject):
         return self._latest.get(kind)
 
     def publish(self, kind, data, save=True):
-        """登记一次任务结果；save=True 时同时写入本地历史。"""
-        if kind not in self._latest:
-            self._latest[kind] = data
-        else:
-            self._latest[kind] = data
+        """登记一次任务结果；save=True 时同时写入本地历史。
+
+        返回历史是否成功落盘（save=False 时恒为 True）。写盘失败通过
+        ``save_failed`` 信号通知界面，避免结果看起来保存成功但实际丢失。
+        """
+        self._latest[kind] = data
+        ok = True
         if save and self.cache is not None:
             try:
-                self.cache.save_result(kind, data)
-            except Exception:
-                pass
+                ok = bool(self.cache.save_result(kind, data))
+            except Exception as exc:  # noqa: BLE001 - 缓存失败不应丢结果
+                ok = False
+                self.save_failed.emit(str(exc))
+            else:
+                if not ok:
+                    self.save_failed.emit(
+                        getattr(self.cache, "last_error", "") or "写入失败")
         self.result_published.emit(kind, data)
-        return data
+        return ok
+
+    def clear_latest(self):
+        """清空内存中的最近结果（清空历史后调用），并通知页面刷新。"""
+        for key in self._latest:
+            self._latest[key] = None
+        self.results_cleared.emit()
 
     # ---------------------------------------------------------------- 快照
     @property

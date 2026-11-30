@@ -146,17 +146,26 @@ def _assert_contiguous(segs, total):
 
 
 def test_init_segments_small_file_is_single():
-    d = _make_dl(total=2 * 1024 * 1024)  # 2MB，小于 MIN_MULTI_SIZE
+    d = _make_dl(total=1024 * 1024)  # 1MB，小于 MIN_MULTI_SIZE
     d._init_segments()
     assert len(d._segs) == 1
     assert d._single_mode is False  # 仍支持 Range，只是不并行
 
 
-def test_init_segments_large_file_starts_four():
+def test_init_segments_two_megabyte_file_uses_two_lanes():
+    total = 2 * 1024 * 1024
+    d = _make_dl(total=total, max_conn=8)
+    d._init_segments()
+    assert len(d._segs) == 2
+    _assert_contiguous(d._segs, total)
+
+
+def test_init_segments_large_file_uses_configured_connections():
     total = 20 * 1024 * 1024
     d = _make_dl(total=total, max_conn=8)
     d._init_segments()
-    assert len(d._segs) == 4  # START_CONNECTIONS
+    assert len(d._segs) == 8  # 用户设置 8 就 8 条起步
+    _assert_contiguous(d._segs, total)
     _assert_contiguous(d._segs, total)
 
 
@@ -177,7 +186,7 @@ def test_init_segments_no_range_single_mode():
 
 def test_split_segment_halves_and_keeps_coverage():
     total = 8 * 1024 * 1024
-    d = _make_dl(total=total, max_conn=8)
+    d = _make_dl(total=total, max_conn=4)
     d._init_segments()
     seg = d._segs[0]
     old_end = seg.end
@@ -224,6 +233,9 @@ def test_resume_state_roundtrip(tmp_path):
     d.filepath = str(tmp_path / "f.bin")
     d.state_path = d.filepath + ".netmeta.json"
     d._state_lock = threading.RLock()
+    # _load_resume 会校验目标文件存在且大小一致
+    with open(d.filepath, "wb") as f:
+        f.truncate(total)
     d._init_segments()
     d._segs[0].pos = 12345
     d._save_state()
@@ -245,6 +257,8 @@ def test_resume_rejects_mismatched_total(tmp_path):
     d.filepath = str(tmp_path / "f.bin")
     d.state_path = d.filepath + ".netmeta.json"
     d._state_lock = threading.RLock()
+    with open(d.filepath, "wb") as f:
+        f.truncate(total)
     d._init_segments()
     d._save_state()
 

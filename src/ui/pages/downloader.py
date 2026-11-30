@@ -3,10 +3,10 @@
 import os
 import time
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QLabel, QLineEdit,
-    QProgressBar, QPushButton, QSizePolicy, QWidget,
+    QMessageBox, QProgressBar, QPushButton, QSizePolicy, QWidget,
 )
 
 import core.theme as theme
@@ -21,6 +21,22 @@ from ui.responsive import ResponsiveColumns
 from ui.workers import DownloadWorker
 
 _EMPTY = "未开始下载"
+
+
+class _MetaElideWatcher(QObject):
+    """窗口/布局变化后按新的可用宽度重新省略 dl_meta。"""
+
+    def __init__(self, page):
+        super().__init__(page)
+        self._page = page
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize:
+            try:
+                self._page._refresh_dl_meta_elide()
+            except RuntimeError:
+                pass
+        return False
 
 
 class DownloaderPageMixin:
@@ -64,7 +80,8 @@ class DownloaderPageMixin:
         self.dl_url_edit = QLineEdit()
         self.dl_url_edit.setPlaceholderText(
             "粘贴 http/https 下载链接，如 https://example.com/file.zip")
-        self.dl_url_edit.setToolTip("粘贴 http/https 下载链接，会自动分段并发加速")
+        self.dl_url_edit.setToolTip("粘贴 http/https 下载链接，按 Enter 或点击开始下载")
+        self.dl_url_edit.returnPressed.connect(self._start_download)
         self.dl_url_edit.setStyleSheet(
             "QLineEdit { background: transparent; border: none;"
             f" font-family: Consolas; font-size: {theme.text_size(10)}px;"
@@ -119,7 +136,7 @@ class DownloaderPageMixin:
 
         progress_card = Card(16, 0)
         head = hbox(12, (0, 0, 0, 14))
-        self.dl_status = lbl("正在下载", 11, theme.TEXT_MAIN, 600)
+        self.dl_status = lbl("未开始下载", 11, theme.TEXT_MAIN, 600)
         self.dl_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         head.addWidget(self.dl_status, 1)
         self.dl_speed_pill = Pill("-- MB/s", "dim", None, small=True)
@@ -134,12 +151,21 @@ class DownloaderPageMixin:
         info = vbox(0, (0, 0, 0, 0))
         self.dl_file_label = lbl(_EMPTY, 12, theme.TEXT_MAIN, 600)
         self.dl_file_label.setMinimumWidth(0)
+        self.dl_file_label.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Preferred)
         info.addWidget(self.dl_file_label)
 
         self.dl_meta = mono(
             f"-- / -- · 剩余 --:-- · {conns} 线程", 9, theme.TEXT_3)
         self.dl_meta.setContentsMargins(0, 6, 0, 0)
+        self.dl_meta.setMinimumWidth(0)
+        self.dl_meta.setSizePolicy(
+            QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._dl_meta_full = ""
         info.addWidget(self.dl_meta)
+        self._dl_meta_watcher = _MetaElideWatcher(self)
+        self.dl_meta.installEventFilter(self._dl_meta_watcher)
+        self._dl_meta_width = 0
 
         self.dl_bar = Bar(0.0, theme.PAPER, 5)
         self.dl_bar.setContentsMargins(0, 12, 0, 0)
@@ -153,18 +179,33 @@ class DownloaderPageMixin:
         transfer.addWidget(self.dl_speed_label)
         info.addLayout(transfer)
         info_row.addLayout(info, 1)
-
-        controls = hbox(6, (0, 0, 0, 0))
-        self.dl_pause_btn = self._dl_icon_button("pause", "暂停 / 继续")
-        self.dl_pause_btn.clicked.connect(self._toggle_pause)
-        self.dl_cancel_btn = self._dl_icon_button("x", "取消下载")
-        self.dl_cancel_btn.clicked.connect(self._cancel_download)
-        self.dl_pause_btn.setEnabled(False)
-        self.dl_cancel_btn.setEnabled(False)
-        controls.addWidget(self.dl_pause_btn)
-        controls.addWidget(self.dl_cancel_btn)
-        info_row.addLayout(controls)
         progress_card.body.addLayout(info_row)
+
+        # 固定高度的操作栏：按钮显示/隐藏不会推挤进度信息或撑宽卡片
+        actions_host = QWidget()
+        actions_host.setFixedHeight(theme.HIT_SMALL)
+        self._dl_actions_host = actions_host
+        actions = hbox(8, (0, 12, 0, 0), actions_host)
+        self.dl_open_file_btn = ghost_button(
+            "打开文件", icon_name="folder")
+        self.dl_open_file_btn.clicked.connect(self._open_downloaded_file)
+        self.dl_pause_btn = ghost_button("暂停", icon_name="pause")
+        self.dl_pause_btn.clicked.connect(self._toggle_pause)
+        self.dl_cancel_btn = ghost_button(
+            "取消", icon_name="x", danger=True)
+        self.dl_cancel_btn.clicked.connect(self._cancel_download)
+        self.dl_delete_btn = ghost_button(
+            "删除任务", icon_name="x", danger=True)
+        self.dl_delete_btn.clicked.connect(self._delete_download_task)
+        actions.addWidget(self.dl_open_file_btn)
+        actions.addWidget(self.dl_delete_btn)
+        actions.addStretch()
+        actions.addWidget(self.dl_pause_btn)
+        actions.addWidget(self.dl_cancel_btn)
+        for button in (self.dl_open_file_btn, self.dl_delete_btn,
+                       self.dl_pause_btn, self.dl_cancel_btn):
+            button.hide()
+        progress_card.body.addWidget(actions_host)
 
         progress_card.body.addSpacing(15)
         progress_card.body.addWidget(hline())
@@ -184,7 +225,7 @@ class DownloaderPageMixin:
         legend = hbox(6, (0, 11, 0, 0))
         legend.addWidget(self._dl_legend("已完成分片", theme.MINT))
         legend.addStretch()
-        legend.addWidget(self._dl_legend("正在写入", theme.PAPER))
+        legend.addWidget(self._dl_legend("正在写入", theme.PAPER_TONE))
         legend.addStretch()
         legend.addWidget(lbl("未分配", 8, theme.TEXT_4, 400, True))
         progress_card.body.addLayout(legend)
@@ -205,7 +246,6 @@ class DownloaderPageMixin:
             "完成后可在保存目录中查看文件。",
             10, theme.TEXT_3, 400, False, 0, wrap=True)
         queue_card.body.addWidget(self.dl_queue_hint)
-        queue_card.body.addStretch()
         left.addWidget(queue_card)
 
         # ================= 右列：镜像源 + 实时速度 + 设置 =================
@@ -225,10 +265,11 @@ class DownloaderPageMixin:
         hint_row.addWidget(self.dl_mirror_status)
         hint_row.addStretch()
         hint = QFrame()
+        hint.setObjectName("dlMirrorHint")
         hint.setLayout(hint_row)
         hint.setStyleSheet(
-            f"QFrame {{ border: 1px solid {theme.LINE}; border-radius: 8px;"
-            " background: transparent; }")
+            f"QFrame#dlMirrorHint {{ border: 1px solid {theme.LINE};"
+            " border-radius: 8px; background: transparent; }")
         mirrors.body.addWidget(hint)
         right.addWidget(mirrors)
 
@@ -236,7 +277,7 @@ class DownloaderPageMixin:
         speed_head = hbox(12, (0, 0, 0, 14))
         speed_head.addWidget(lbl("实时速度", 11, theme.TEXT_MAIN, 600))
         speed_head.addStretch()
-        speed_head.addWidget(lbl("60 S", 9, theme.TEXT_3, 400, True, 0.8))
+        speed_head.addWidget(lbl("30 S", 9, theme.TEXT_3, 400, True, 0.8))
         speed.body.addLayout(speed_head)
         self.dl_chart = AreaChart([])
         speed.body.addWidget(self.dl_chart, 1)
@@ -249,55 +290,43 @@ class DownloaderPageMixin:
         speed.body.addLayout(chart_foot)
         right.addWidget(speed, 1)
 
-        settings = Card(16, 0)
+        settings = Card(16, 0, tone=theme.INK)
         settings.head("加速设置", "SAVED")
         settings.body.addSpacing(14)
         settings.body.addWidget(self._dl_setting_row(
             "并发线程", self._dl_conn_select(conns), top_border=False))
+        self.dl_mirror_switch = Switch(
+            self.settings.get_bool("download_mirror", True))
+        self.dl_mirror_switch.setToolTip(
+            "大文件会并发探测第三方镜像并按实测速度选择来源；\n"
+            "关闭后只从原始地址下载，不再向镜像站点发送链接。")
+        self.dl_mirror_switch.toggled.connect(self._dl_mirror_toggled)
+        settings.body.addWidget(self._dl_setting_row(
+            "镜像加速", self.dl_mirror_switch, top_border=True))
         settings.body.addWidget(self._dl_setting_row(
             "分片方式", mono("自动", 10, theme.TEXT_MAIN), top_border=True))
-        self.dl_resume_switch = Switch(True)
-        self.dl_resume_switch.setToolTip("断点续传始终启用")
         settings.body.addWidget(self._dl_setting_row(
-            "断点续传", self.dl_resume_switch, top_border=True))
+            "断点续传", Pill("始终启用", "ok", "ok", small=True),
+            top_border=True))
         right.addWidget(settings)
-
-        # 保留原控件（镜像加速勾选决定 Downloader 的多源策略）
-        self.dl_accel_on = QCheckBox()
-        self.dl_accel_on.setChecked(True)
-        self.dl_accel_on.hide()
 
         self._dl_speed_hist = []
         self._dl_peak = 0.0
+        self._dl_cancelling = False
+        self._dl_meta_full = ""
 
         self.dl_dir_edit.setText(self._default_dir())
         self._dl_sync_dir_label()
 
     # ---------------------------------------------------------------- 组件
     @staticmethod
-    def _dl_icon_button(icon_name, tip):
-        button = QPushButton()
-        button.setFixedSize(32, 32)
-        button.setCursor(Qt.PointingHandCursor)
-        button.setToolTip(tip)
-        button.setIcon(icons.pixmap(icon_name, 13, theme.TEXT_3, 1.6))
-        button.setIconSize(QSize(13, 13))
-        button.setStyleSheet(
-            f"QPushButton {{ background: transparent; color: transparent;"
-            f" border: 1px solid {theme.LINE}; border-radius: 7px; padding: 0; }}"
-            f"QPushButton:hover {{ border-color: {theme.LINE_STRONG}; }}"
-            "QPushButton:disabled { border-color: "
-            f"{theme.LINE}; }}")
-        return button
-
-    @staticmethod
     def _dl_legend(text, color):
         row = QWidget()
         layout = hbox(6, (0, 0, 0, 0), row)
         swatch = QLabel()
         swatch.setFixedSize(7, 7)
-        swatch.setStyleSheet(
-            f"background-color: {color}; border-radius: 1px;")
+        swatch.setStyleSheet(theme.translate_qss(
+            f"background-color: {color}; border-radius: 1px;", theme.PAPER_TONE))
         layout.addWidget(swatch)
         layout.addWidget(lbl(text, 8, theme.TEXT_4, 400, True))
         return row
@@ -340,7 +369,9 @@ class DownloaderPageMixin:
         select.setCursor(Qt.PointingHandCursor)
         select.setToolTip("调整并发线程数")
         select.addItems(["1", "4", "8", "12", "16"])
-        value = str(current if current in (1, 4, 8, 12, 16) else 8)
+        value = str(current)
+        if select.findText(value) < 0:
+            select.addItem(value)
         select.setCurrentText(value)
         select.setStyleSheet(
             "QComboBox { background: transparent; border: none; padding: 0;"
@@ -353,6 +384,7 @@ class DownloaderPageMixin:
             " selection-background-color: #17171a;"
             f" font-family: Consolas; font-size: {theme.text_size(9)}px; }}")
         select.currentTextChanged.connect(self._dl_conn_changed)
+        self.dl_conn_select = select
         return select
 
     def _dl_conn_changed(self, text):
@@ -361,7 +393,29 @@ class DownloaderPageMixin:
         except (TypeError, ValueError):
             return
         self.settings.update({"download_connections": value})
-        self._set_status(f"并发线程数已设为 {value}")
+        self._set_status(f"并发线程数已设为 {value}", "ok")
+
+    def _dl_mirror_toggled(self, checked):
+        self.settings.update({"download_mirror": bool(checked)})
+        self._set_status(
+            "镜像加速已开启" if checked else "镜像加速已关闭，仅使用原始地址",
+            "ok")
+
+    def _sync_downloader_settings(self):
+        """从设置页返回时同步线程数与镜像开关，避免两处显示不一致。"""
+        conns = self._dl_conns()
+        select = getattr(self, "dl_conn_select", None)
+        if select is not None:
+            target = str(conns)
+            if select.findText(target) < 0:
+                select.addItem(target)
+            if select.currentText() != target:
+                select.setCurrentText(target)
+        switch = getattr(self, "dl_mirror_switch", None)
+        if switch is not None:
+            desired = self.settings.get_bool("download_mirror", True)
+            if switch.isChecked() != desired:
+                switch.setChecked(desired)
 
     def _dl_conns(self):
         try:
@@ -379,30 +433,19 @@ class DownloaderPageMixin:
     def _dl_new_task(self):
         """清空地址并聚焦输入，准备新任务。"""
         if self._dl_worker is not None and self._dl_worker.isRunning():
-            self._set_status("当前已有下载任务进行中")
+            self._set_status("当前已有下载任务进行中", "warn")
             return
         self.dl_url_edit.clear()
         self.dl_url_edit.setFocus()
-        self.dl_status.setText("新建任务")
-        self.dl_file_label.setText(_EMPTY)
-        self.dl_meta.setText("-- / -- · 剩余 --:--")
-        self.dl_ring.set_percent(0)
-        self.dl_bar.set_ratio(0)
-        self.dl_lanes.set_progress(0)
-        self.dl_speed_pill.setText("-- MB/s")
-        self.dl_done_label.setText("已下载 --")
-        self.dl_speed_label.setText("-- MB/s")
-        self.dl_chart_speed.setText("-- MB/s")
+        self._reset_dl_view("新建任务")
         try:
-            self._dl_speed_hist = []
-            self._dl_peak = 0.0
-            self.dl_chart.set_series([])
-            self.dl_peak_label.setText("峰值 --")
-            self.dl_mirror_status.setText("等待下载任务")
             self.dl_mirror_note.setText(
-                "未开始下载。启用加速后，程序会在下载时探测镜像并选择较快的源。")
+                "未开始下载。启用镜像加速后，程序会在下载时探测镜像并选择较快的源。"
+                if self.settings.get_bool("download_mirror", True)
+                else "未开始下载。镜像加速已关闭，将只使用原始地址。")
         except Exception:
             pass
+        self._set_dl_controls(False)
 
     # ---------------------------------------------------------------- 目录
     def _choose_download_dir(self):
@@ -450,6 +493,11 @@ class DownloaderPageMixin:
             self._set_status(f"无法打开文件夹：{e}")
 
     # ---------------------------------------------------------------- 格式化
+    @staticmethod
+    def _elide_filename(name, limit=46):
+        name = str(name or "")
+        return name if len(name) <= limit else name[: limit - 1] + "…"
+
     def _fmt_size(self, n):
         try:
             n = max(0, int(n))
@@ -474,7 +522,9 @@ class DownloaderPageMixin:
     def _fmt_eta(seconds):
         try:
             seconds = max(0, int(seconds))
-        except Exception:
+        except (TypeError, ValueError):
+            return "--:--"
+        if seconds > 7 * 86400:
             return "--:--"
         if seconds >= 3600:
             return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
@@ -483,39 +533,122 @@ class DownloaderPageMixin:
     # ---------------------------------------------------------------- 状态
     def _set_dl_controls(self, running):
         self.dl_start_btn.setEnabled(not running)
-        self.dl_pause_btn.setEnabled(running)
-        self.dl_cancel_btn.setEnabled(running)
         self.dl_url_edit.setEnabled(not running)
         self.dl_dir_edit.setEnabled(not running)
+        self.dl_pause_btn.setVisible(running)
+        self.dl_cancel_btn.setVisible(running)
+        self.dl_pause_btn.setEnabled(running)
+        self.dl_cancel_btn.setEnabled(running)
+        if not running:
+            self.dl_delete_btn.setVisible(False)
+            self.dl_open_file_btn.setVisible(False)
         if running:
-            self.dl_pause_btn.setText("暂停")
-            self.dl_pause_btn.setIcon(
-                icons.pixmap("pause", 13, theme.TEXT_3, 1.6))
+            self._set_pause_button(False)
+
+    def _set_pause_button(self, paused):
+        self.dl_pause_btn.setText("继续" if paused else "暂停")
+        self.dl_pause_btn.setIcon(icons.pixmap(
+            "play" if paused else "pause", 13, theme.TEXT_3, 1.6))
+
+    def _show_result_actions(self):
+        """任务结束后显示与结果相关的操作：打开文件 / 删除任务。"""
+        self.dl_pause_btn.hide()
+        self.dl_cancel_btn.hide()
+        d = self._dl
+        path = str(getattr(d, "filepath", "") or "") if d is not None else ""
+        done = bool(getattr(d, "completed", False))
+        self.dl_open_file_btn.setVisible(done and bool(path) and os.path.isfile(path))
+        self.dl_delete_btn.setVisible(d is not None)
+
+    def _set_dl_meta(self, text):
+        """完成后的长路径也只占一行，避免把页面最小宽度顶大。"""
+        full = str(text or "")
+        self._dl_meta_full = full
+        width = self.dl_meta.width()
+        if width <= 0:
+            width = 360
+        self._dl_meta_width = width
+        elided = self.dl_meta.fontMetrics().elidedText(
+            full, Qt.ElideMiddle, max(60, width - 2))
+        self.dl_meta.setText(elided)
+        self.dl_meta.setToolTip(full)
+
+    def _refresh_dl_meta_elide(self):
+        """布局/窗口变化后重新按实际宽度省略，避免文字被硬裁切。"""
+        full = getattr(self, "_dl_meta_full", "")
+        if not full:
+            return
+        width = self.dl_meta.width()
+        if width <= 0 or abs(width - getattr(self, "_dl_meta_width", 0)) < 4:
+            return
+        self._set_dl_meta(full)
+
+    def _reset_dl_view(self, status_text):
+        """清空进度展示；保留 URL 与保存目录，方便同一链接重试。"""
+        self.dl_status.setText(status_text)
+        self.dl_status.setStyleSheet(
+            f"color: {theme.TEXT_MAIN}; background: transparent;")
+        self.dl_file_label.setText(_EMPTY)
+        self._set_dl_meta("-- / -- · 剩余 --:--")
+        self.dl_ring.set_percent(0)
+        self.dl_bar.set_ratio(0)
+        self.dl_lanes.set_progress(0)
+        self.dl_speed_pill.setText("-- MB/s")
+        self.dl_done_label.setText("已下载 --")
+        self.dl_speed_label.setText("-- MB/s")
+        self.dl_chart_speed.setText("-- MB/s")
+        self.dl_progress.setValue(0)
+        self.dl_open_file_btn.hide()
+        self.dl_delete_btn.hide()
+        try:
+            self._dl_speed_hist = []
+            self._dl_peak = 0.0
+            self.dl_chart.set_series([])
+            self.dl_peak_label.setText("峰值 --")
+            self.dl_mirror_status.setText("等待下载任务")
+            self.dl_lanes_note.setText(f"{self._dl_conns()} 线程 · 自动分片")
+        except Exception:
+            pass
 
     def _start_download(self):
         if self._dl_worker is not None and self._dl_worker.isRunning():
-            self._set_status("当前已有下载任务进行中")
+            self._set_status("当前已有下载任务进行中", "warn")
             return
         url = self.dl_url_edit.text().strip()
         err = validate_url(url)
         if err:
-            self.dl_status.setText(f"{err}")
-            self.dl_status.setStyleSheet(
-                f"color: {theme.ERROR}; background: transparent;")
+            self._dl_url_error(err)
             return
+        self.dl_url_edit.setStyleSheet(
+            "QLineEdit { background: transparent; border: none;"
+            f" font-family: Consolas; font-size: {theme.text_size(10)}px;"
+            f" color: {theme.TEXT_2}; padding: 0; }}"
+            f"QLineEdit:focus {{ color: {theme.TEXT_MAIN}; }}")
         save_dir = self._dl_save_dir()
         try:
             os.makedirs(save_dir, exist_ok=True)
         except Exception as e:
             self.dl_status.setText(f"无法创建保存文件夹：{e}")
+            self.dl_status.setStyleSheet(
+                f"color: {theme.ERROR}; background: transparent;")
+            self._set_status(f"无法创建保存文件夹：{e}", "error", 6000)
+            return
+        if not os.path.isdir(save_dir):
+            self._set_status(f"保存位置不是文件夹：{save_dir}", "error", 6000)
             return
 
         conns = self._dl_conns()
+        mirror = bool(getattr(self, "dl_mirror_switch", None)
+                      and self.dl_mirror_switch.isChecked())
         self._dl = Downloader(
-            url, save_dir, max_workers=conns,
-            mirror=self.dl_accel_on.isChecked())
+            url, save_dir, max_workers=conns, mirror=mirror)
         self._dl_worker = DownloadWorker(self._dl, self)
         self._dl_worker.done.connect(self._on_dl_worker_done)
+        finished_signal = getattr(self._dl_worker, "finished", None)
+        if finished_signal is not None:
+            finished_signal.connect(
+                lambda w=self._dl_worker: self._on_dl_thread_finished(w))
+        self._workers.append(self._dl_worker)
 
         self._dl_speed_hist = []
         self._dl_peak = 0.0
@@ -523,15 +656,19 @@ class DownloaderPageMixin:
             self.dl_chart.set_series([])
             self.dl_peak_label.setText("峰值 --")
             self.dl_lanes_note.setText(f"{conns} 线程 · 自动分片")
-            self.dl_mirror_note.setText("正在探测镜像并按实测速度选择来源…")
-            self.dl_mirror_status.setText("探测中")
+            self.dl_mirror_note.setText(
+                "正在探测镜像并按实测速度选择来源…" if mirror
+                else "镜像加速已关闭，将从原始地址下载。")
+            self.dl_mirror_status.setText("探测中" if mirror else "直连下载")
         except Exception:
             pass
+        self._dl_cancelling = False
         self._set_dl_controls(True)
         self._begin_task("download")
         self._prev_done = 0.0
         self._prev_t = time.time()
         self._activity_at = time.time()
+        self._dl_finalized = False
         self._dl_ema = None
         self.dl_progress.setValue(0)
         self.dl_ring.set_percent(0)
@@ -542,23 +679,69 @@ class DownloaderPageMixin:
         self.dl_status.setStyleSheet(
             f"color: {theme.TEXT_MAIN}; background: transparent;")
         self.dl_file_label.setText("正在获取文件信息…")
-        self.dl_meta.setText("-- / -- · 剩余 --:--")
+        self._set_dl_meta("-- / -- · 剩余 --:--")
         self.dl_done_label.setText("已下载 --")
         self.dl_speed_label.setText("-- MB/s")
         self.dl_chart_speed.setText("-- MB/s")
+        open_btn = getattr(self, "dl_open_file_btn", None)
+        if open_btn is not None:
+            open_btn.hide()
 
         if self._dl_timer is None:
             self._dl_timer = QTimer(self)
-            self._dl_timer.setInterval(200)
+            self._dl_timer.setInterval(500)
             self._dl_timer.timeout.connect(self._tick_download)
         self._dl_timer.start()
         self._set_status("开始下载")
-        self._dl_worker.start()
+        try:
+            self._dl_worker.start()
+        except Exception as exc:  # noqa: BLE001 - 线程启动失败也要复位按钮
+            self._set_status(f"无法启动下载：{exc}", "error", 6000)
+            worker = self._dl_worker
+            self._dl_worker = None
+            self._on_dl_thread_finished(worker)
+
+    def _dl_url_error(self, message):
+        """URL 校验失败：输入框标红并聚焦，而不是只改状态文字。"""
+        self.dl_status.setText(str(message))
+        self.dl_status.setStyleSheet(
+            f"color: {theme.ERROR}; background: transparent;")
+        self.dl_url_edit.setStyleSheet(
+            "QLineEdit { background: transparent; border: none;"
+            f" border-bottom: 1px solid {theme.ERROR};"
+            f" font-family: Consolas; font-size: {theme.text_size(10)}px;"
+            f" color: {theme.TEXT_MAIN}; padding: 0; }}")
+        self.dl_url_edit.setFocus()
+        self.dl_url_edit.selectAll()
+        self._set_status(str(message), "error", 6000)
+
+    def _on_dl_thread_finished(self, worker=None):
+        """下载线程结束：唯一兜底收尾，保证按钮/进度条不会永久卡住。"""
+        worker = worker or self._dl_worker
+        if worker is not None and worker in self._workers:
+            self._workers.remove(worker)
+        if worker is self._dl_worker:
+            self._dl_worker = None
+        if worker is not None:
+            try:
+                # TaskWorker.finished 表示线程已退出，延迟删除是安全的
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+        # done 信号可能因为异常没有送达：在线程结束时补一次收尾
+        if not getattr(self, "_dl_finalized", True):
+            self._on_dl_finished(getattr(worker, "d", None))
 
     def _dl_save_dir(self):
         """地址栏只显示目录名，真实路径来自设置 / 默认目录。"""
         configured = (self.settings.get("download_dir", "") or "").strip()
-        return configured or self._default_dir()
+        if not configured:
+            return self._default_dir()
+        try:
+            os.makedirs(configured, exist_ok=True)
+            return configured
+        except OSError:
+            return self._default_dir()
 
     def _tick_download(self):
         d = self._dl
@@ -589,15 +772,30 @@ class DownloaderPageMixin:
 
         self.dl_ring.set_percent(int(round(percent)))
         self.dl_bar.set_ratio(percent / 100.0)
-        self.dl_lanes.set_progress(int(round(percent)))
+        workers = getattr(d, "active_workers", 0)
+        try:
+            segments, lane_total = d.lane_snapshot(16)
+        except Exception:
+            segments, lane_total = [], 0
+        if lane_total > 0 and segments:
+            self.dl_lanes.set_segments(segments, lane_total,
+                                       lanes=len(segments))
+            self.dl_lanes_note.setText(
+                f"{len(segments)} 分片 · {workers} 线程")
+        else:
+            self.dl_lanes.set_progress(int(round(percent)))
+            self.dl_lanes_note.setText(f"{workers} 线程 · 自动分片")
 
         remaining = ((total - done) / speed) if total > 0 and speed > 0 else 0
-        workers = getattr(d, "active_workers", 0)
+        eta_text = "--:--"
+        if speed >= 1024 and 0 < remaining <= 7 * 86400:
+            eta_text = self._fmt_eta(remaining)
         name = getattr(d, "filename", None) or "download.bin"
-        self.dl_file_label.setText(name)
-        self.dl_meta.setText(
+        self.dl_file_label.setText(self._elide_filename(name))
+        self.dl_file_label.setToolTip(name)
+        self._set_dl_meta(
             f"{self._fmt_size(done)} / {self._fmt_size(total)}"
-            f" · 剩余 {self._fmt_eta(remaining)} · {workers} 线程")
+            f" · 剩余 {eta_text} · {workers} 线程")
         self.dl_done_label.setText(f"已下载 {self._fmt_size(done)}")
         speed_text = self._fmt_dl_speed(speed)
         self.dl_speed_label.setText(speed_text)
@@ -635,35 +833,55 @@ class DownloaderPageMixin:
             self.dl_bar.set_ratio(1.0)
             self.dl_lanes.set_progress(100)
             self.dl_speed_pill.setText("完成")
-            self._set_dl_controls(False)
+            # 等线程真正退出后再恢复「开始下载」，避免和收尾线程抢状态
+            self.dl_pause_btn.setEnabled(False)
+            self.dl_cancel_btn.setEnabled(False)
+            self.dl_start_btn.setEnabled(False)
         elif d.error:
             self.dl_status.setText(f"{d.error}")
+            self.dl_status.setStyleSheet(
+                f"color: {theme.ERROR}; background: transparent;")
+            # 出错后仍允许取消收尾；开始按钮等线程结束再恢复（可续传）
+            self.dl_pause_btn.setEnabled(False)
+            self.dl_cancel_btn.setEnabled(True)
+            self.dl_start_btn.setEnabled(False)
+        elif d.is_cancelled() or getattr(self, "_dl_cancelling", False):
+            self.dl_status.setText("正在取消下载…")
             self.dl_status.setStyleSheet(
                 f"color: {theme.WARNING}; background: transparent;")
             self.dl_pause_btn.setEnabled(False)
             self.dl_cancel_btn.setEnabled(False)
-        elif d.is_cancelled():
-            self.dl_status.setText("下载已取消")
-            self.dl_status.setStyleSheet(
-                f"color: {theme.TEXT_2}; background: transparent;")
-            self._set_dl_controls(False)
+            self.dl_start_btn.setEnabled(False)
         elif d.is_paused():
+            self._activity_at = now
+            self._set_pause_button(True)
             self.dl_status.setText("已暂停（点击「继续」恢复）")
             self.dl_status.setStyleSheet(
                 f"color: {theme.WARNING}; background: transparent;")
-        else:
+        elif total > 0 and getattr(d, "probed", False):
             stall = now - self._activity_at
+            limit = int(getattr(d, "conn_limit", workers) or workers)
+            backoffs = int(getattr(d, "backoff_count", 0) or 0)
             if stall >= 15:
-                self.dl_status.setText("已较长时间无进展，可能服务器已断开连接")
+                if backoffs:
+                    self.dl_status.setText(
+                        f"服务器长时间无响应，已降到 {limit} 条连接重试…")
+                else:
+                    self.dl_status.setText("已较长时间无进展，可能服务器已断开连接")
                 self.dl_status.setStyleSheet(
                     f"color: {theme.ERROR}; background: transparent;")
             elif stall > 2.5:
-                self.dl_status.setText(
-                    f"网络波动，正在重连/重试（已自动重试 {d.retries} 次）…")
+                hint = f"（已自动重试 {d.retries} 次"
+                if backoffs and limit < int(getattr(d, "max_conn", limit)):
+                    hint += f"，已降到 {limit} 条连接"
+                hint += "）"
+                self.dl_status.setText(f"网络波动，正在重连/重试{hint}…")
                 self.dl_status.setStyleSheet(
                     f"color: {theme.WARNING}; background: transparent;")
             else:
                 text = "正在下载"
+                if backoffs and limit < int(getattr(d, "max_conn", limit)):
+                    text = f"已降到 {limit} 条连接继续下载"
                 if getattr(d, "mirror_used", False):
                     src = getattr(d, "mirror_source", "") or ""
                     host = src.split("//")[-1].split("/")[0] if "//" in src else src
@@ -671,22 +889,39 @@ class DownloaderPageMixin:
                 self.dl_status.setText(text)
                 self.dl_status.setStyleSheet(
                     f"color: {theme.TEXT_MAIN}; background: transparent;")
+                self._set_pause_button(False)
             if not self.dl_pause_btn.isEnabled():
                 self.dl_pause_btn.setEnabled(True)
                 self.dl_cancel_btn.setEnabled(True)
+        else:
+            # 探测阶段（还没拿到文件大小）不算停滞；给用户明确状态
+            self._activity_at = now
+            self.dl_status.setText("正在探测下载源…")
+            self.dl_status.setStyleSheet(
+                f"color: {theme.TEXT_2}; background: transparent;")
+            self._set_pause_button(False)
 
     def _on_dl_worker_done(self, _result=None):
-        self._on_dl_finished()
+        worker = self._dl_worker
+        self._on_dl_finished(getattr(worker, "d", None))
 
-    def _on_dl_finished(self):
-        # 线程已结束，做一次最终状态收尾
+    def _on_dl_finished(self, downloader=None):
+        # 线程已结束，做一次最终状态收尾；重复调用直接跳过
+        if getattr(self, "_dl_finalized", False):
+            return
+        self._dl_finalized = True
+        self._dl_cancelling = False
         self._end_task("download")
-        d = self._dl
+        d = downloader or self._dl
         if self._dl_timer is not None:
             self._dl_timer.stop()
         self._set_dl_controls(False)
+        if getattr(self, "_closing", False):
+            return
         self.dl_start_btn.setText("开始下载")
+        open_btn = getattr(self, "dl_open_file_btn", None)
         if d is None:
+            self._show_result_actions()
             return
         if d.completed:
             self.dl_status.setText("下载完成")
@@ -700,22 +935,57 @@ class DownloaderPageMixin:
             if getattr(d, "mirror_used", False):
                 src = getattr(d, "mirror_source", "") or ""
                 host = src.split("//")[-1].split("/")[0] if "//" in src else src
-                self.dl_meta.setText(f"已保存到：{d.filepath}（镜像 {host}）")
+                self._set_dl_meta(f"已保存到：{d.filepath}（镜像 {host}）")
             else:
-                self.dl_meta.setText(f"已保存到：{d.filepath}")
-            self._set_status(f"下载完成：{d.filename}")
+                self._set_dl_meta(f"已保存到：{d.filepath}")
+            self._set_status(f"下载完成：{d.filename}", "ok")
+            self._notify(f"下载完成：{d.filename}", "ok")
+            self._notify_desktop("下载完成", d.filename, "ok")
         elif d.error:
             # 探测失败（从未开始下载）时不宜提示"续传"，语义更准确的提示如下
             if getattr(d, "probed", False):
-                self.dl_status.setText(f"{d.error}（可重新点击「开始下载」续传）")
+                message = f"{d.error}（可重新点击「开始下载」续传）"
             else:
-                self.dl_status.setText(f"{d.error}")
+                message = str(d.error)
+            self.dl_status.setText(message)
             self.dl_status.setStyleSheet(
-                f"color: {theme.WARNING}; background: transparent;")
+                f"color: {theme.ERROR}; background: transparent;")
+            self.dl_speed_pill.setText("已中止")
+            if open_btn is not None:
+                open_btn.hide()
+            self._set_status(message, "error", 6000)
+            self._notify(message, "error", 5000)
+            self._notify_desktop("下载失败", message, "error")
         elif d.is_cancelled():
-            self.dl_status.setText("下载已取消")
+            resumable = not getattr(d, "_single_mode", False)
+            message = ("下载已取消（进度已保留，可用同一链接续传）"
+                       if resumable else
+                       "下载已取消（该服务器不支持断点续传，将从头开始）")
+            self.dl_status.setText(message)
             self.dl_status.setStyleSheet(
                 f"color: {theme.TEXT_2}; background: transparent;")
+            self.dl_speed_pill.setText("已取消")
+            if open_btn is not None:
+                open_btn.hide()
+            self._set_status(message, "warn", 5000)
+            self._notify(message, "warn")
+        self._show_result_actions()
+
+    def _open_downloaded_file(self):
+        """打开刚下载完成的文件。"""
+        d = self._dl
+        path = str(getattr(d, "filepath", "") or "") if d is not None else ""
+        if not path or not os.path.isfile(path):
+            self._set_status("文件不存在或尚未下载完成", "error", 5000)
+            self._notify("文件不存在或尚未下载完成", "error")
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                self._set_status("仅支持 Windows 打开文件")
+        except Exception as e:
+            self._set_status(f"无法打开文件：{e}", "error", 6000)
 
     def _toggle_pause(self):
         d = self._dl
@@ -723,21 +993,75 @@ class DownloaderPageMixin:
             return
         if d.is_paused():
             d.resume()
+            self._activity_at = time.time()
+            self._prev_t = time.time()
             self._resume_task("download")
-            self.dl_pause_btn.setText("暂停")
-            self.dl_pause_btn.setIcon(icons.pixmap("pause", 13, theme.TEXT_3, 1.6))
-            self._set_status("已继续下载")
+            self._set_pause_button(False)
+            self._set_status("已继续下载", "ok")
         else:
             d.pause()
+            self._activity_at = time.time()
+            self._prev_t = time.time()
             self._pause_task("download")
-            self.dl_pause_btn.setText("继续")
-            self.dl_pause_btn.setIcon(icons.pixmap("play", 13, theme.TEXT_3, 1.6))
-            self._set_status("已暂停下载")
+            self._set_pause_button(True)
+            self._set_status("已暂停下载（不会因长时间暂停而中断）", "warn")
 
     def _cancel_download(self):
         d = self._dl
         if d is None:
             return
+        self._dl_cancelling = True
+        worker = self._dl_worker
+        try:
+            if worker is not None and hasattr(worker, "cancel"):
+                worker.cancel()      # 同时置位 TaskWorker 的取消标志
+        except Exception:
+            pass
         d.cancel()
+        self.dl_pause_btn.setEnabled(False)
         self.dl_cancel_btn.setEnabled(False)
-        self._set_status("正在取消下载...")
+        self.dl_start_btn.setEnabled(False)
+        self.dl_status.setText("正在取消下载…")
+        self.dl_status.setStyleSheet(
+            f"color: {theme.WARNING}; background: transparent;")
+        self._set_status("正在取消下载…", "warn")
+
+    def _delete_download_task(self):
+        """移除当前任务；可选择同时删除磁盘上的文件与续传状态。"""
+        worker = self._dl_worker
+        if worker is not None and worker.isRunning():
+            self._set_status("请先取消正在进行的下载，再删除任务", "warn")
+            return
+        d = self._dl
+        path = str(getattr(d, "filepath", "") or "") if d is not None else ""
+        state_path = path + ".netmeta.json" if path else ""
+        box = QMessageBox(self)
+        box.setWindowTitle("删除任务")
+        box.setIcon(QMessageBox.Question)
+        box.setText("确定删除当前下载任务？")
+        box.setInformativeText(
+            f"文件：{path}\n\n取消勾选可只移除任务，保留文件用于续传。"
+            if path else "当前没有已下载的文件。")
+        checkbox = QCheckBox("同时删除已下载文件")
+        checkbox.setChecked(False)
+        if path:
+            box.setCheckBox(checkbox)
+        box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() != QMessageBox.Ok:
+            return
+        if path and checkbox.isChecked():
+            for target in (path, state_path):
+                if not target:
+                    continue
+                try:
+                    if os.path.isfile(target):
+                        os.remove(target)
+                except OSError as exc:
+                    self._set_status(f"删除文件失败：{exc}", "error", 6000)
+                    return
+        self._dl = None
+        self._dl_finalized = True
+        self._set_dl_controls(False)
+        self._reset_dl_view("任务已删除")
+        self._set_status("任务已删除", "ok")

@@ -2,28 +2,50 @@
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QLabel, QMessageBox, QProgressBar, QSizePolicy, QWidget,
+    QFrame, QGridLayout, QLabel, QMessageBox, QSizePolicy, QWidget,
 )
 
 import core.theme as theme
 from ui.kit import (
-    Bar, Card, Hint, IconButton, Pill, card_head, eyebrow, font, ghost_button,
+    Bar, Card, Hint, Pill, card_head, eyebrow, font, ghost_button,
     hbox, hline, ic, lbl, mono, page_head, primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
 from ui.workers import (
-    DnsApplyWorker, DnsCurrentWorker, DnsRestoreWorker, DnsTestWorker)
+    DnsApplyWorker, DnsCurrentWorker, DnsRestoreWorker, DnsTestWorker,
+    worker_running)
 
 
 def _recolor(label, color):
     """只改颜色；字号由统一字体阶管理。"""
-    label.setStyleSheet(f"color: {color}; background: transparent;")
+    label.setStyleSheet(
+        f"color: {theme.resolve(color, theme.tone_of(label))};"
+        " background: transparent;")
+
+
+def _safe_float(value, default=0.0):
+    """把可能为 None/字符串的测量值安全转成浮点数。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 class _DnsAction(QLabel):
     """榜单行尾的「应用」文字按钮。"""
 
     clicked = Signal()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -49,11 +71,18 @@ class DnsPageMixin:
         self.dns_apply_top_btn.clicked.connect(self._apply_best_dns)
         self._dns_apply_btn = self.dns_apply_top_btn
 
+        self.dns_test_btn = primary_button("测试 DNS", None)
+        self.dns_test_btn.setToolTip("重新测试所有候选 DNS")
+        self.dns_test_btn.clicked.connect(self._start_dns_test)
+        # 兼容既有测试与调用点：dns_btn 就是页头的测试按钮
+        self.dns_btn = self.dns_test_btn
+
         self.dns_head = page_head(
             "DNS / RESOLVER BENCHMARK",
             "把每一次解析，交给更近的节点。",
-            "尚未测试。点击右上角刷新按钮，开始测试公共 DNS。",
-            [self.dns_restore_btn, self.dns_apply_top_btn])
+            "点击右上角「测试 DNS」开始测试公共 DNS。",
+            [self.dns_restore_btn, self.dns_apply_top_btn,
+             self.dns_test_btn])
         layout.addWidget(self.dns_head)
 
         body = ResponsiveColumns(left_stretch=16, right_stretch=10)
@@ -119,27 +148,18 @@ class DnsPageMixin:
         list_head = hbox(10, (0, 0, 0, 0))
         list_head.addWidget(lbl("候选节点", 11, theme.TEXT_MAIN, 600))
         list_head.addStretch()
-        self.dns_btn = IconButton("refresh", 32, 14)
-        self.dns_btn.setToolTip("重新测试所有候选 DNS")
-        self.dns_btn.clicked.connect(self._start_dns_test)
-        list_head.addWidget(self.dns_btn)
+        self.dns_cancel_btn = ghost_button("取消")
+        self.dns_cancel_btn.setToolTip("停止当前 DNS 测试")
+        self.dns_cancel_btn.clicked.connect(self._cancel_dns_test)
+        self.dns_cancel_btn.hide()
+        list_head.addWidget(self.dns_cancel_btn)
         self.dns_count_note = lbl("0 SERVERS · P95", 9, theme.TEXT_3, 400,
                                   True, 0.8)
         list_head.addWidget(self.dns_count_note)
         self.dns_list_card.body.addLayout(list_head)
         self.dns_list_card.body.addSpacing(14)
 
-        self.dns_progress = QProgressBar()
-        self.dns_progress.setFixedHeight(3)
-        self.dns_progress.setTextVisible(False)
-        self.dns_progress.setStyleSheet(
-            "QProgressBar { background-color: #17171a; border: none;"
-            " border-radius: 2px; }"
-            f"QProgressBar::chunk {{ background-color: {theme.PAPER};"
-            " border-radius: 2px; }")
-        self.dns_progress.hide()
-        self.dns_list_card.body.addWidget(self.dns_progress)
-
+        # 进度统一由内容区顶部的彗星条呈现，这里只保留具体节点文字
         self.dns_progress_label = lbl("", 9, theme.TEXT_3)
         self.dns_progress_label.hide()
         self.dns_list_card.body.addWidget(self.dns_progress_label)
@@ -166,7 +186,7 @@ class DnsPageMixin:
         # ---------------- 右列：解析质量 + 说明 ----------------
         right = body.right
 
-        quality_card = Card(16, 0)
+        quality_card = Card(16, 0, tone=theme.INK)
         quality_card.body.addWidget(card_head("解析质量", "LAST 20"))
         quality_card.body.addSpacing(14)
         big_row = hbox(0, (0, 0, 0, 0))
@@ -191,7 +211,7 @@ class DnsPageMixin:
             quality_card.body.addWidget(self._dns_stat_row(key, value_label))
         right.addWidget(quality_card)
 
-        note_card = Card(16, 0)
+        note_card = Card(16, 0, tone=theme.ASH)
         note_card.body.addWidget(card_head("为什么是 DNS", "NOTE"))
         note_card.body.addSpacing(14)
         note_card.body.addWidget(lbl(
@@ -228,13 +248,18 @@ class DnsPageMixin:
         node = QFrame()
         node.setObjectName("dnsNode")
         if rec:
+            tone = theme.TONES[theme.PAPER_TONE]
             node.setStyleSheet(
-                f"QFrame#dnsNode {{ background-color: #098bffd1;"
-                f" border: 1px solid {theme.MINT_LINE}; border-radius: 10px; }}")
+                f"QFrame#dnsNode {{ background-color: {tone.ok_tint};"
+                f" border: 1px solid {tone.ok_line};"
+                " border-radius: 10px; }")
         else:
+            # 当前节点：白卡上的黑 chip，内部文字按黑面取色
+            theme.mark_tone(node, theme.INK)
             node.setStyleSheet(
-                "QFrame#dnsNode { background-color: #09090b;"
-                f" border: 1px solid {theme.LINE}; border-radius: 10px; }}")
+                "QFrame#dnsNode { background-color: " + theme.VOID + ";"
+                f" border: 1px solid {theme.LINE_STRONG};"
+                " border-radius: 10px; }")
         return node
 
     @staticmethod
@@ -270,32 +295,59 @@ class DnsPageMixin:
         badge = lbl(text, 7, theme.MINT if mint else theme.TEXT_3, 400, True,
                     0.56)
         border = theme.MINT_LINE if mint else theme.LINE
-        background = "#098bffd1" if mint else "transparent"
-        badge.setStyleSheet(
-            f"color: {'#8bffd1' if mint else theme.TEXT_3};"
+        background = theme.MINT_DIM if mint else "transparent"
+        badge.setStyleSheet(theme.translate_qss(
+            f"color: {theme.MINT if mint else theme.TEXT_3};"
             f" border: 1px solid {border}; border-radius: 4px;"
-            f" padding: 3px 4px; background-color: {background};")
+            f" padding: 3px 4px; background-color: {background};",
+            theme.PAPER_TONE))
         return badge
 
     # ---------------------------------------------------------------- 当前 DNS
     def _load_current_dns(self):
         """加载当前DNS（ipconfig / 原生查询在后台执行，避免切页卡顿）"""
         self._dns_loaded = True
+        if worker_running(getattr(self, "_dns_current_worker", None)):
+            return
         self.current_dns_label.setText("正在读取…")
         self._dns_current_worker = DnsCurrentWorker()
         self._dns_current_worker.done.connect(self._on_current_dns)
         self._start_worker(self._dns_current_worker)
 
     def _on_current_dns(self, dns_list):
-        """当前DNS读取完成"""
-        self._dns_current = list(dns_list or [])
-        if not dns_list:
-            self.current_dns_label.setText("未获取到 DNS")
-            self.current_dns_label.setToolTip("")
+        """当前DNS读取完成；核心层用字符串表达错误时不当作 DNS 地址显示。"""
+        self._dns_current_worker = None
+        raw = list(dns_list or [])
+        valid = []
+        for item in raw:
+            if self._looks_like_ip(item):
+                valid.append(str(item))
+        if raw and not valid:
+            message = "；".join(str(item) for item in raw)
+            self._dns_current = []
+            self.current_dns_label.setText("读取失败")
+            self.current_dns_label.setToolTip(message)
+            self._dns_current_error = message
+            self._set_status(f"读取当前 DNS 失败：{message}", "warn", 5000)
         else:
-            self.current_dns_label.setText("、".join(dns_list))
-            self.current_dns_label.setToolTip("、".join(dns_list))
+            self._dns_current = valid
+            self._dns_current_error = ""
+            if not valid:
+                self.current_dns_label.setText("未获取到 DNS")
+                self.current_dns_label.setToolTip("")
+            else:
+                self.current_dns_label.setText("、".join(valid))
+                self.current_dns_label.setToolTip("、".join(valid))
         self._refresh_dns_compare()
+
+    @staticmethod
+    def _looks_like_ip(value):
+        import ipaddress
+        try:
+            ipaddress.ip_address(str(value).strip())
+            return True
+        except ValueError:
+            return False
 
     def _refresh_dns_compare(self):
         """把当前 / 推荐节点与实测差值写回对比卡。"""
@@ -313,6 +365,8 @@ class DnsPageMixin:
         elif current:
             name = known["name"] if known else "当前 DNS"
             self.dns_current_meta.setText(f"{name} · 当前系统设置 · UDP")
+        elif getattr(self, "_dns_current_error", ""):
+            self.dns_current_meta.setText("读取失败 · 可点击刷新重试")
         else:
             self.dns_current_meta.setText("正在读取系统 DNS")
 
@@ -323,23 +377,36 @@ class DnsPageMixin:
             self.dns_rec_ip_label.setText(str(best.get("ip", "--")))
             self.dns_rec_meta.setText(
                 f"{best.get('name', '推荐 DNS')} · P95 {latency} ms{doh}")
-            self.dns_compare_pill.setText("可优化")
         else:
             self.dns_rec_ip_label.setText("尚未测试")
             self.dns_rec_meta.setText("完成测速后显示推荐")
             self.dns_compare_pill.setText("待测试")
+            self.dns_compare_pill.set_tone("dim")
         if getattr(self, "dns_apply_top_btn", None) is not None:
             self.dns_apply_top_btn.setEnabled(bool(best))
 
         if best and match:
-            diff = float(match.get("p95") or match.get("latency") or 0) - float(
-                best.get("p95") or best.get("latency") or 0)
-            if diff >= 0:
-                self.dns_delta_label.setText(f"-{diff:.0f} ms")
+            current_lat = _safe_float(match.get("p95") or match.get("latency") or 0)
+            best_lat = float(best.get("p95") or best.get("latency") or 0)
+            diff = current_lat - best_lat
+            if diff <= 1.0:
+                self.dns_compare_pill.setText("已是最优")
+                self.dns_compare_pill.set_tone("ok")
+                self.dns_delta_label.setText("0 ms")
                 _recolor(self.dns_delta_label, theme.MINT)
             else:
-                self.dns_delta_label.setText(f"+{abs(diff):.0f} ms")
-                _recolor(self.dns_delta_label, theme.TEXT_3)
+                self.dns_compare_pill.setText("可优化")
+                self.dns_compare_pill.set_tone("warn")
+                self.dns_delta_label.setText(f"-{diff:.0f} ms")
+                _recolor(self.dns_delta_label, theme.MINT)
+        elif best:
+            if getattr(self, "_dns_current_error", ""):
+                self.dns_compare_pill.setText("待比较")
+            else:
+                self.dns_compare_pill.setText("可优化")
+            self.dns_compare_pill.set_tone("warn")
+            self.dns_delta_label.setText("—")
+            _recolor(self.dns_delta_label, theme.TEXT_3)
         else:
             self.dns_delta_label.setText("—")
             _recolor(self.dns_delta_label, theme.TEXT_3)
@@ -359,59 +426,121 @@ class DnsPageMixin:
     # ---------------------------------------------------------------- 测速
     def _start_dns_test(self):
         """开始DNS测试"""
+        if getattr(self, "_dns_write_busy", False):
+            self._set_status("正在写入 DNS，请稍候", "warn")
+            return
+        if worker_running(getattr(self, "_dns_test_worker", None)):
+            self._set_status("DNS 测试正在进行中，请稍候", "warn")
+            return
         self.logger.info("开始DNS测试")
         self._dns_best = None
         self._dns_best_ip = None
+        self._dns_results = []
         self.dns_apply_top_btn.setEnabled(False)
+        self.dns_restore_btn.setEnabled(False)
+        self.dns_btn.setEnabled(False)
+        self.dns_cancel_btn.setEnabled(True)
+        self.dns_cancel_btn.show()
         self.dns_rec_ip_label.setText("测试中…")
         self.dns_rec_meta.setText("正在测试候选节点")
         self.dns_delta_label.setText("—")
         self.dns_compare_pill.setText("测试中")
-        self.dns_btn.setEnabled(False)
+        self.dns_compare_pill.set_tone("dim")
+        self.dns_best_value.setText("--")
+        self.dns_quality_desc.setText("正在测试候选节点…")
+        self.dns_success_value.setText("—")
+        self.dns_doh_value.setText("—")
+        for label in getattr(self, "_dns_gain_labels", {}).values():
+            label.setText("—")
         self.dns_count_note.setText("测试中 · P95")
-        self.dns_progress.show()
         self.dns_progress_label.show()
-        self.dns_progress.setValue(0)
-        self.dns_progress_label.setText("正在测试候选节点...")
+        self.dns_progress_label.setText("准备测试候选节点…")
+        self.dns_head.set_title("正在测试公共 DNS…")
+        self.dns_head.set_desc("多轮采样后按 P95 排序，请稍候。")
 
         self._clear_dns_list()
         self.dns_list_layout.addWidget(self._dns_list_hint("正在测试候选节点..."))
         self.dns_list_layout.addStretch()
 
-        self._set_status("正在测试DNS服务器...")
+        self._set_status("正在测试 DNS 服务器...")
 
-        self.worker = DnsTestWorker()
-        self.worker.progress.connect(self._on_dns_progress)
-        self.worker.done.connect(self._on_dns_finished)
-        self._start_worker(self.worker)
+        self._dns_test_worker = DnsTestWorker()
+        self._dns_test_worker.progress.connect(self._on_dns_progress)
+        self._dns_test_worker.done.connect(self._on_dns_finished)
+        self._start_worker(self._dns_test_worker)
+
+    def _cancel_dns_test(self):
+        """取消正在进行的 DNS 测试（只作用于本页任务）。"""
+        worker = getattr(self, "_dns_test_worker", None)
+        if worker_running(worker):
+            worker.cancel()
+            self.dns_cancel_btn.setEnabled(False)
+            self.dns_progress_label.setText("正在取消…")
+            self._set_status("正在取消 DNS 测试…", "warn")
+
+    def _finish_dns_test_controls(self):
+        """测试结束时恢复所有 DNS 操作按钮。"""
+        self.dns_btn.setEnabled(True)
+        self.dns_restore_btn.setEnabled(True)
+        self.dns_cancel_btn.hide()
+        self.dns_apply_top_btn.setEnabled(bool(self._dns_best))
 
     def _on_dns_progress(self, percent, name):
-        """DNS测试进度"""
-        self.dns_progress.setValue(percent)
-        self.dns_progress_label.setText(f"正在测试: {name} ({percent}%)")
+        """DNS 测试进度（进度条统一由顶部彗星条呈现）"""
+        self.dns_progress_label.setText(f"正在测试：{name} ({percent}%)")
 
     def _on_dns_finished(self, results):
-        """DNS测试完成（结果为空表示任务失败）"""
-        self.dns_btn.setEnabled(True)
-        self.dns_progress.hide()
+        """DNS测试完成（区分成功 / 取消 / 失败）"""
         self.dns_progress_label.hide()
+        self._finish_dns_test_controls()
 
-        if not results:
+        worker = getattr(self, "_dns_test_worker", None)
+        cancelled = bool(getattr(worker, "was_cancelled", False))
+        error = str(getattr(worker, "error_message", "") or "")
+        self._dns_test_worker = None
+
+        if cancelled or not results:
             self.dns_count_note.setText("0 SERVERS · P95")
             self._clear_dns_list()
-            self.dns_list_layout.addWidget(
-                self._dns_list_hint("测试未完成，请点击刷新重试"))
+            if cancelled:
+                hint = "测试已取消，点击刷新可重新测试"
+                self.dns_compare_pill.setText("已取消")
+                self.dns_compare_pill.set_tone("warn")
+                self.dns_head.set_title("DNS 测试已取消。")
+                self.dns_head.set_desc("本次结果不会写入历史。")
+                self._set_status("DNS 测试已取消", "warn")
+            else:
+                hint = "测试未完成，请点击刷新重试"
+                self.dns_compare_pill.setText("测试失败")
+                self.dns_compare_pill.set_tone("error")
+                self.dns_head.set_title("DNS 测试没有完成。")
+                self.dns_head.set_desc(error or "请检查网络后重试。")
+                self._set_status(
+                    f"DNS 测试失败：{error or '未知错误'}", "error", 6000)
+                self._notify(f"DNS 测试失败：{error or '未知错误'}", "error")
+            self.dns_list_layout.addWidget(self._dns_list_hint(hint))
             self.dns_list_layout.addStretch()
-            self._set_status("DNS 测试未完成，请重试")
+            self.dns_rec_ip_label.setText("尚未测试")
+            self.dns_rec_meta.setText("完成测速后显示推荐")
+            self.dns_best_value.setText("--")
+            self.dns_quality_desc.setText("—")
+            self.dns_success_value.setText("—")
+            self.dns_doh_value.setText("—")
+            for label in getattr(self, "_dns_gain_labels", {}).values():
+                label.setText("—")
             return
 
         self._dns_results = results
         best_dns, advice = self.dns_optimizer.get_best_dns(results)
         self._dns_best = best_dns
         self.dns_count_note.setText(f"{len(results)} SERVERS · P95")
-        self.dns_head.set_title("找到更近的解析节点。")
-        self.dns_head.set_desc(
-            f"已测试 {len(results)} 个公共 DNS，基于多轮采样取 P95。")
+        if best_dns:
+            self.dns_head.set_title("找到更近的解析节点。")
+            self.dns_head.set_desc(
+                f"已测试 {len(results)} 个公共 DNS，基于多轮采样取 P95。")
+        else:
+            self.dns_head.set_title("没有可用的 DNS 结果。")
+            self.dns_head.set_desc(advice or "所有候选节点均未成功响应。")
 
         current = self._dns_current[0] if self._dns_current else ""
         match = next((r for r in results
@@ -422,7 +551,7 @@ class DnsPageMixin:
             self._dns_best_ip = best_dns.get("ip")
             self.dns_best_value.setText(f"{float(p95):.0f}")
             if match:
-                current_p95 = float(match.get("p95", match.get("latency") or 0))
+                current_p95 = _safe_float(match.get("p95") or match.get("latency") or 0)
                 gain = current_p95 - float(p95 or 0)
                 self.dns_quality_desc.setText(
                     f"推荐节点 P95 · 比当前{'快' if gain >= 0 else '慢'} "
@@ -468,12 +597,14 @@ class DnsPageMixin:
                 index + 1, dns, max_latency, last=index == len(results) - 1)
         self.dns_list_layout.addStretch()
 
-        self._set_status("DNS测试完成")
-        self._notify("DNS 测试完成", "ok")
-        try:
+        if best_dns:
+            self._set_status("DNS测试完成", "ok")
+            self._notify("DNS 测试完成", "ok")
+        else:
+            self._set_status("DNS 测试完成，但没有可用节点", "warn", 5000)
+            self._notify("没有可用的 DNS 结果", "warn")
+        if best_dns:
             self.state.publish("dns", results)
-        except Exception:
-            self.cache.save_result("dns", results)
 
     def _clear_dns_list(self):
         """清空DNS列表"""
@@ -552,18 +683,28 @@ class DnsPageMixin:
             self.dns_list_layout.addWidget(hline())
 
     def _apply_dns_ip(self, dns_ip):
-        """榜单行「应用」：选中该 IP 并走与一键应用相同的确认流程。"""
-        if not dns_ip:
+        """榜单行「应用」：直接应用该行地址，不覆盖推荐值。"""
+        if not dns_ip or getattr(self, "_dns_write_busy", False):
             return
-        self._dns_best_ip = dns_ip
-        self._apply_best_dns()
+        self._apply_best_dns(dns_ip)
+
+    def _set_dns_write_busy(self, busy):
+        """应用/恢复期间禁用其他写操作，避免两个 netsh 并发。"""
+        self._dns_write_busy = bool(busy)
+        self.dns_btn.setEnabled(not busy)
+        self.dns_restore_btn.setEnabled(not busy)
+        self.dns_apply_top_btn.setEnabled(
+            (not busy) and bool(getattr(self, "_dns_best", None)))
 
     # ---------------------------------------------------------------- 应用 / 恢复
-    def _apply_best_dns(self):
-        """一键应用最优DNS（写入操作在后台线程执行）"""
-        dns_ip = getattr(self, "_dns_best_ip", None)
+    def _apply_best_dns(self, dns_ip=None):
+        """一键应用最优DNS（写入操作在后台线程执行）。"""
+        if getattr(self, "_dns_write_busy", False):
+            self._set_status("正在写入 DNS，请稍候", "warn")
+            return
+        dns_ip = dns_ip or getattr(self, "_dns_best_ip", None)
         if not dns_ip:
-            self._set_status("请先完成 DNS 测速，再应用推荐")
+            self._set_status("请先完成 DNS 测速，再应用推荐", "warn")
             return
 
         reply = QMessageBox.question(
@@ -572,14 +713,13 @@ class DnsPageMixin:
             "这会修改您电脑的网络设置，需要管理员权限。\n"
             "设置后可能需要重启浏览器才能生效。\n\n"
             "是否继续？",
-            QMessageBox.Yes | QMessageBox.No
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if reply != QMessageBox.Yes:
             return
 
         self._set_status("正在设置DNS...")
-        if getattr(self, "_dns_apply_btn", None) is not None:
-            self._dns_apply_btn.setEnabled(False)
+        self._set_dns_write_busy(True)
         worker = DnsApplyWorker(dns_ip)
         worker.done.connect(self._on_dns_set_finished)
         self._dns_action_worker = worker
@@ -587,12 +727,13 @@ class DnsPageMixin:
 
     def _on_dns_set_finished(self, result):
         """DNS 写入结束：提示结果并刷新当前 DNS"""
-        if getattr(self, "_dns_apply_btn", None) is not None:
-            self._dns_apply_btn.setEnabled(True)
+        self._set_dns_write_busy(False)
         if not result:
-            self._set_status("设置 DNS 未完成，请重试")
+            self._set_status("设置 DNS 未完成，请重试", "error", 5000)
+            self._notify("设置 DNS 未完成，请重试", "error")
             return
         success, message = result
+        self._dns_action_worker = None
         if success:
             QMessageBox.information(self, "设置成功", message)
             self._load_current_dns()
@@ -601,24 +742,28 @@ class DnsPageMixin:
             except Exception:
                 pass
             self._notify("DNS 已更新", "ok")
+            self._set_status("就绪")
         else:
             QMessageBox.warning(self, "设置失败", message)
             self._notify("DNS 设置失败", "error")
-        self._set_status("就绪")
+            self._set_status(f"DNS 设置失败：{message}", "error", 6000)
 
     def _restore_dhcp(self):
         """恢复为自动获取 DNS（后台执行）"""
+        if getattr(self, "_dns_write_busy", False):
+            self._set_status("正在写入 DNS，请稍候", "warn")
+            return
         reply = QMessageBox.question(
             self, "恢复自动获取DNS",
             "将把所有活动网卡的 DNS 恢复为「自动获取（DHCP）」，\n"
             "也就是由路由器重新下发 DNS。\n\n是否继续？",
-            QMessageBox.Yes | QMessageBox.No
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if reply != QMessageBox.Yes:
             return
 
         self._set_status("正在恢复自动获取DNS...")
-        self.dns_restore_btn.setEnabled(False)
+        self._set_dns_write_busy(True)
         worker = DnsRestoreWorker()
         worker.done.connect(self._on_dns_restore_finished)
         self._dns_action_worker = worker
@@ -626,14 +771,18 @@ class DnsPageMixin:
 
     def _on_dns_restore_finished(self, result):
         """恢复 DHCP 结束"""
-        self.dns_restore_btn.setEnabled(True)
+        self._set_dns_write_busy(False)
         if not result:
-            self._set_status("恢复自动获取 DNS 未完成，请重试")
+            self._set_status("恢复自动获取 DNS 未完成，请重试", "error", 5000)
+            self._notify("恢复自动获取 DNS 未完成，请重试", "error")
             return
         success, message = result
+        self._dns_action_worker = None
         if success:
             QMessageBox.information(self, "恢复成功", message)
             self._load_current_dns()
+            self._set_status("就绪")
         else:
             QMessageBox.warning(self, "恢复失败", message)
-        self._set_status("就绪")
+            self._notify("恢复自动获取 DNS 失败", "error")
+            self._set_status(f"恢复自动获取 DNS 失败：{message}", "error", 6000)

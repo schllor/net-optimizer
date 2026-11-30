@@ -1,32 +1,35 @@
 """网速测试页：仪表读数 + 本次结果 / 链路质量 / 最近 7 次，对应设计稿 screen-04。"""
 
 import math
+from collections import deque
 from datetime import datetime
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QProgressBar, QWidget
+from PySide6.QtGui import QAction, QColor, QCursor, QPainter, QPen
+from PySide6.QtWidgets import QMenu, QWidget
 
 import core.theme as theme
 from core.version import __version__
 from ui.kit import (
-    Bars, Card, Gauge, MiniGrid, Pill, Segmented, card_head, font, ghost_button,
-    hbox, hline, ic, lbl, mono, page_head, primary_button, vbox,
+    AreaChart, Bars, Card, Gauge, MiniGrid, Pill, Segmented, card_head, font,
+    ghost_button, hbox, hline, ic, lbl, mono, page_head, primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
-from ui.workers import SpeedTestWorker
+from ui.workers import SpeedTestWorker, worker_running
 
 
 def _recolor(label, color):
     """只改颜色；字号由 kit/全局字体阶统一管理。"""
-    label.setStyleSheet(f"color: {color}; background: transparent;")
+    label.setStyleSheet(
+        f"color: {theme.resolve(color, theme.tone_of(label))};"
+        " background: transparent;")
 
 
 class _SpeedGauge(Gauge):
     """复用 kit 仪表的弧线 / 刻度 / 指针绘制，中央读数改由真实数据标签显示。"""
 
     def __init__(self, parent=None):
-        super().__init__(600, parent)
+        super().__init__(1000, parent)
         self.center = QWidget(self)
         self.center.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         box = vbox(0, (0, 0, 0, 0), self.center)
@@ -52,6 +55,7 @@ class _SpeedGauge(Gauge):
                          int(height * 0.52) - self.center.height() // 2)
 
     def paintEvent(self, event):
+        tone = theme.on(self)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         width, height = self.width(), self.height()
@@ -63,11 +67,11 @@ class _SpeedGauge(Gauge):
         cx, cy = 230.0, 230.0
         arc_rect = QRectF(cx - 190, cy - 190, 380, 380)
 
-        painter.setPen(QPen(QColor(255, 255, 255, 23), 2))
+        painter.setPen(QPen(QColor(tone.track), 2))
         painter.drawArc(arc_rect, 0, 180 * 16)
 
         ratio = min(1.0, self._value / self._max) if self._max else 0.0
-        pen = QPen(QColor(theme.PAPER), 2)
+        pen = QPen(QColor(tone.fg), 2)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
         painter.drawArc(arc_rect, 180 * 16, -int(ratio * 180 * 16))
@@ -77,7 +81,7 @@ class _SpeedGauge(Gauge):
             angle = math.radians(-90 + index * 7.5)
             radius = 173 if index % 4 == 0 else 180
             painter.setPen(QPen(
-                QColor(255, 255, 255, 82 if index % 4 == 0 else 33), 1))
+                QColor(tone.mid if index % 4 == 0 else tone.track), 1))
             painter.drawLine(
                 QPointF(cx + radius * math.sin(angle),
                         cy - radius * math.cos(angle)),
@@ -85,22 +89,25 @@ class _SpeedGauge(Gauge):
                         cy - 188 * math.cos(angle)))
 
         needle = math.radians(-90 + ratio * 180)
-        pen = QPen(QColor(theme.PAPER), 2.4)
+        pen = QPen(QColor(tone.fg), 2.4)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
         painter.drawLine(QPointF(cx, cy), QPointF(
             cx + 132 * math.sin(needle), cy - 132 * math.cos(needle)))
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(theme.PAPER))
+        painter.setBrush(QColor(tone.fg))
         painter.drawEllipse(QPointF(cx, cy), 6, 6)
-        painter.setBrush(QColor("#050506"))
+        painter.setBrush(QColor(tone.bg))
         painter.drawEllipse(QPointF(cx, cy), 2.2, 2.2)
 
-        painter.setPen(QColor(theme.TEXT_3))
+        painter.setPen(QColor(tone.fg3))
         painter.setFont(font(8, 400, True))
-        for x, y, text in ((25, 247, "0"), (85, 92, "150"), (230, 31, "300"),
-                           (375, 92, "450"), (435, 247, "600")):
-            painter.drawText(QRectF(x - 24, y - 10, 48, 12),
+        labels = [0.0, 0.25, 0.5, 0.75, 1.0]
+        positions = ((25, 247), (85, 92), (230, 31), (375, 92), (435, 247))
+        for ratio, (x, y) in zip(labels, positions):
+            value = self._max * ratio
+            text = f"{value:.0f}" if value >= 10 else f"{value:.1f}"
+            painter.drawText(QRectF(x - 26, y - 10, 52, 12),
                              Qt.AlignCenter, text)
         painter.end()
 
@@ -121,7 +128,7 @@ class SpeedPageMixin:
         self.speed_cancel_btn.clicked.connect(self._cancel_speed_test)
         self.speed_cancel_btn.hide()
 
-        self.speed_btn = primary_button("重新测试", None)
+        self.speed_btn = primary_button("开始测速", None)
         self.speed_btn.clicked.connect(self._start_speed_test)
 
         self.speed_head = page_head(
@@ -147,6 +154,11 @@ class SpeedPageMixin:
 
         self.speed_gauge = _SpeedGauge()
         self.speed_gauge_card.body.addWidget(self.speed_gauge, 1)
+
+        self.speed_chart = AreaChart()
+        self.speed_chart.setFixedHeight(64)
+        self.speed_chart.hide()
+        self.speed_gauge_card.body.addWidget(self.speed_chart)
 
         self.speed_gauge_card.body.addSpacing(8)
         self.speed_gauge_card.body.addWidget(hline())
@@ -178,23 +190,21 @@ class SpeedPageMixin:
         self.speed_status_label.hide()
         self.speed_gauge_card.body.addWidget(self.speed_status_label)
 
-        self.speed_progress = QProgressBar()
-        self.speed_progress.setFixedHeight(3)
-        self.speed_progress.setTextVisible(False)
-        self.speed_progress.setStyleSheet(
-            "QProgressBar { background-color: #17171a; border: none;"
-            " border-radius: 2px; }"
-            f"QProgressBar::chunk {{ background-color: {theme.PAPER};"
-            " border-radius: 2px; }")
-        self.speed_progress.hide()
-        self.speed_gauge_card.body.addWidget(self.speed_progress)
+        # 任务进度统一由内容区顶部彗星条呈现
         body.add_left(self.speed_gauge_card, 16)
 
         # ---------------- 右：结果 / 质量 / 历史 ----------------
         right = body.right
 
-        result_card = Card(16, 0)
-        result_card.body.addWidget(card_head("本次结果", "REALTIME"))
+        result_card = Card(16, 0, tone=theme.INK)
+        result_head = QWidget()
+        head_row = hbox(10, (0, 0, 0, 0), result_head)
+        head_row.addWidget(lbl("本次结果", 11, theme.TEXT_MAIN, 600))
+        head_row.addStretch()
+        node_btn = ghost_button("更换节点")
+        node_btn.clicked.connect(self._show_node_menu)
+        head_row.addWidget(node_btn)
+        result_card.body.addWidget(result_head)
         result_card.body.addSpacing(14)
 
         self.download_value = mono("--", 12, theme.TEXT_MAIN)
@@ -207,6 +217,16 @@ class SpeedPageMixin:
             result_card.body.addWidget(hline())
             result_card.body.addWidget(
                 self._speed_result_row(key, value_label, unit))
+
+        self.server_value = mono("自动选择", 9, theme.TEXT_2)
+        self.server_value.setToolTip("测速完成后显示实际使用的节点")
+        result_card.body.addWidget(hline())
+        result_card.body.addWidget(self._speed_result_row("节点", self.server_value, ""))
+
+        self.egress_value = mono("--", 9, theme.TEXT_2)
+        self.egress_value.setMaximumWidth(210)
+        result_card.body.addWidget(hline())
+        result_card.body.addWidget(self._speed_result_row("出口", self.egress_value, ""))
         right.addWidget(result_card)
 
         quality_card = Card(16, 0)
@@ -217,10 +237,9 @@ class SpeedPageMixin:
         quality_card.body.addWidget(quality_host)
         right.addWidget(quality_card)
         self._speed_quality_grid = None
-        self._refresh_speed_quality({})
+        self._refresh_speed_quality({}, {})
 
         history_card = Card(16, 0)
-        history_card.body.addStretch()
         history_card.body.addWidget(card_head("最近 7 次", "Mbps"))
         history_card.body.addSpacing(14)
         self.speed_hist_bars = Bars([], gap=7, radius=2)
@@ -233,20 +252,25 @@ class SpeedPageMixin:
         self.speed_hist_first = mono("--/--", 9, theme.TEXT_3)
         hist_foot.addWidget(self.speed_hist_first)
         hist_foot.addStretch()
-        hist_foot.addWidget(mono("今天", 9, theme.TEXT_3))
+        self.speed_hist_last_label = mono("最近", 9, theme.TEXT_3)
+        hist_foot.addWidget(self.speed_hist_last_label)
         hist_foot.addStretch()
         self.speed_hist_best = mono("暂无记录", 9, theme.MINT)
         hist_foot.addWidget(self.speed_hist_best)
         history_card.body.addLayout(hist_foot)
-        right.addWidget(history_card, 0)
-        right.addStretch(1)
+        right.addWidget(history_card, 1)
 
         self._speed_mode = 0
         self._speed_results = {}
         self._live_style_dl = False
         self._live_style_up = False
+        self._chart_dl = deque(maxlen=48)
+        self._chart_up = deque(maxlen=48)
+        self._chart_scale = 100.0
+        self._gauge_scale = {"download": 1000.0, "upload": 1000.0}
         self._refresh_speed_history()
         self._refresh_speed_readout()
+        self._restore_last_speed_result()
 
     # ---------------------------------------------------------------- 组件
     @staticmethod
@@ -256,7 +280,8 @@ class SpeedPageMixin:
         line.addWidget(lbl(key, 10, theme.TEXT_3))
         line.addStretch()
         line.addWidget(value_label)
-        line.addWidget(lbl(unit, 9, theme.TEXT_3))
+        if unit:
+            line.addWidget(lbl(unit, 9, theme.TEXT_3))
         return row
 
     @staticmethod
@@ -264,7 +289,62 @@ class SpeedPageMixin:
         _recolor(label, color)
 
     def _speed_desc(self):
-        return f"自动选择测速节点 · {datetime.now():%H:%M} 更新"
+        return f"自动选择最近节点 · 智能时长 · {datetime.now():%H:%M} 更新"
+
+    @staticmethod
+    def _server_text(server):
+        server = server or {}
+        name = server.get("name") or "自动选择"
+        latency = server.get("latency_ms")
+        if isinstance(latency, (int, float)) and latency > 0:
+            return f"{name} · {latency:.0f}ms"
+        return str(name)
+
+    @staticmethod
+    def _egress_text(server):
+        server = server or {}
+        parts = [str(server.get(key) or "") for key in ("ip", "isp", "colo")]
+        text = " · ".join(part for part in parts if part) or "--"
+        if len(text) > 30:
+            text = text[:29] + "…"
+        return text
+
+    def _apply_server_info(self, server):
+        server = server or {}
+        self.server_value.setText(self._server_text(server))
+        self.egress_value.setText(self._egress_text(server))
+        full = " · ".join(str(server.get(key) or "") for key in
+                          ("ip", "isp", "colo") if server.get(key))
+        self.egress_value.setToolTip(full or "未读取到出口信息")
+
+    def _show_node_menu(self):
+        """节点菜单：自动选择 / 自定义地址 / 当前节点信息。"""
+        menu = QMenu(self)
+        auto = QAction("自动选择（推荐）", menu)
+        auto.triggered.connect(lambda: self._set_server_mode("auto"))
+        menu.addAction(auto)
+        custom = QAction("使用自定义节点…", menu)
+        custom.triggered.connect(self._open_speed_settings)
+        menu.addAction(custom)
+        menu.addSeparator()
+        server = (self._speed_results or {}).get("server") or {}
+        current = QAction(
+            ("当前：" + self._server_text(server))
+            if server.get("name") else "尚未测速", menu)
+        current.setEnabled(False)
+        menu.addAction(current)
+        menu.exec(QCursor.pos())
+
+    def _set_server_mode(self, mode):
+        if self.settings.update({"speed_server_mode": mode}):
+            self._set_status(
+                "已切换为自动选择测速节点" if mode == "auto"
+                else "已切换为自定义节点，请在设置中填写地址", "ok")
+        else:
+            self._set_status("保存测速节点设置失败", "error")
+
+    def _open_speed_settings(self):
+        self._switch_page("settings")
 
     # ---------------------------------------------------------------- 数据
     def _previous_download(self):
@@ -289,20 +369,34 @@ class SpeedPageMixin:
             return "与上次基本持平"
         return f"比上次{'快' if diff > 0 else '慢'} {abs(diff):.0f}%"
 
-    def _refresh_speed_quality(self, ping):
+    def _refresh_speed_quality(self, ping, results=None):
         ping = ping or {}
+        results = results if isinstance(results, dict) else (self._speed_results or {})
 
-        def value_of(key, fmt):
-            value = ping.get(key)
+        def value_of(source, key, fmt):
+            value = (source or {}).get(key)
             return fmt.format(value) if isinstance(value, (int, float)) else "--"
 
         loss = ping.get("loss_rate")
+        loaded = results.get("loaded_latency") or {}
+        bufferbloat = results.get("bufferbloat") or {}
+        added = bufferbloat.get("added_ms")
+        grade = bufferbloat.get("grade") or "--"
+        if grade == "unknown":
+            grade = "--"
+        added_text = f"{float(added):.0f}" if isinstance(added, (int, float)) else "--"
+        loaded_ms = loaded.get("down_p95") or loaded.get("up_p95")
+        loaded_text = (f"{float(loaded_ms):.0f}"
+                       if isinstance(loaded_ms, (int, float)) else "--")
         items = (
-            ("P50 延迟", value_of("p50", "{:.0f}"), "ms", theme.TEXT_MAIN),
-            ("P95 延迟", value_of("p95", "{:.0f}"), "ms", theme.TEXT_MAIN),
-            ("抖动", value_of("jitter_ms", "{:.1f}"), "ms", theme.TEXT_MAIN),
-            ("丢包", value_of("loss_rate", "{:.1f}"), "%",
+            ("P50 延迟", value_of(ping, "p50", "{:.0f}"), "ms", theme.TEXT_MAIN),
+            ("P95 延迟", value_of(ping, "p95", "{:.0f}"), "ms", theme.TEXT_MAIN),
+            ("抖动", value_of(ping, "jitter_ms", "{:.1f}"), "ms", theme.TEXT_MAIN),
+            ("丢包", value_of(ping, "loss_rate", "{:.1f}"), "%",
              theme.TEXT_MAIN if not loss else theme.WARNING),
+            ("满载延迟", loaded_text, "ms", theme.TEXT_MAIN),
+            ("缓冲膨胀", grade, added_text + "ms" if added_text != "--" else "",
+             theme.TEXT_MAIN),
         )
         old = self._speed_quality_grid
         if old is not None:
@@ -310,7 +404,7 @@ class SpeedPageMixin:
             old.hide()
             old.setParent(None)
             old.deleteLater()
-        grid = MiniGrid(items, 2)
+        grid = MiniGrid(items, 3)
         self._quality_layout.addWidget(grid)
         self._speed_quality_grid = grid
 
@@ -332,6 +426,7 @@ class SpeedPageMixin:
 
         if speeds:
             best = max(speeds)
+            scale = max(100.0, math.ceil(best / 100.0) * 100.0)
             values = []
             for index, speed in enumerate(speeds):
                 if speed == best:
@@ -340,19 +435,34 @@ class SpeedPageMixin:
                     style = "cur"
                 else:
                     style = ""
-                values.append((min(1.0, speed / 600.0), style))
+                values.append((min(1.0, speed / scale), style))
             first = dates[0] if dates else "--/--"
+            last = dates[-1] if dates else "最近"
             best_text = f"最高 {best:.0f}"
             self.speed_hist_hint.hide()
         else:
             values = []
             first = "--/--"
+            last = "最近"
             best_text = "暂无记录"
             self.speed_hist_hint.show()
 
         self.speed_hist_bars.set_values(values)
         self.speed_hist_first.setText(first)
+        self.speed_hist_last_label.setText(last)
         self.speed_hist_best.setText(best_text)
+
+    @staticmethod
+    def _nice_scale(value):
+        """把表盘满刻度收敛到 100/250/500/1000… 的常用档位。"""
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return 1000.0
+        for scale in (100, 250, 500, 1000, 2500, 5000, 10000):
+            if value <= scale * 0.85:
+                return float(scale)
+        return 10000.0
 
     def _refresh_speed_readout(self):
         """把当前模式的真实结果写进仪表读数、单位和状态胶囊。"""
@@ -363,26 +473,34 @@ class SpeedPageMixin:
         self.speed_title_label.setText(titles[mode])
         self.speed_gauge.unit_label.setText(units[mode])
 
-        value, max_value, pill_text = None, 600, "等待测速"
+        value, max_value, pill_text = None, 1000.0, "等待测速"
         if mode == 0:
             data = results.get("download") or {}
+            max_value = self._gauge_scale.get("download", 1000.0)
             if data.get("success"):
                 value = float(data.get("speed_mbps") or 0)
+                max_value = self._gauge_scale["download"] = self._nice_scale(
+                    max(value * 1.15, 1.0))
                 pill_text = self._compare_text(value)
             elif data:
                 pill_text = "下载测速未完成"
         elif mode == 1:
             data = results.get("upload") or {}
+            max_value = self._gauge_scale.get("upload", 1000.0)
             if data.get("success"):
                 value = float(data.get("speed_mbps") or 0)
+                max_value = self._gauge_scale["upload"] = self._nice_scale(
+                    max(value * 1.15, 1.0))
                 pill_text = "本次上传测速完成"
             elif data:
                 pill_text = "上传测速未完成"
         else:
             data = results.get("ping") or {}
+            max_value = 200.0
             if data.get("success"):
                 value = float(data.get("avg_latency") or 0)
-                max_value = 200
+                max_value = (200.0 if value <= 170 else
+                             500.0 if value <= 450 else 1000.0)
                 pill_text = "本次延迟测试完成"
             elif data:
                 pill_text = "延迟测试未完成"
@@ -391,6 +509,42 @@ class SpeedPageMixin:
             f"{value:.1f}" if value is not None else "0.0")
         self.speed_gauge.set_value(value or 0.0, max_value)
         self.speed_gauge.pill.setText(pill_text)
+        self.speed_gauge.pill.set_tone("ok" if value is not None else "dim")
+
+    def _restore_last_speed_result(self):
+        """启动/切页时恢复上一次真实测速结果，而不是空白等新测试。"""
+        try:
+            data = self.state.get_latest("speed")
+        except Exception:
+            data = None
+        if not isinstance(data, dict) or not data:
+            return
+        download = data.get("download") or {}
+        upload = data.get("upload") or {}
+        ping = data.get("ping") or {}
+        if not download.get("success") and not ping.get("success"):
+            return
+
+        self._speed_results = data
+        if ping.get("success"):
+            self.ping_value.setText(str(ping.get("avg_latency")))
+        else:
+            self.ping_value.setText("--")
+        if download.get("success"):
+            self.download_value.setText(str(download.get("speed_mbps")))
+        else:
+            self.download_value.setText("--")
+        if upload.get("success"):
+            self.upload_value.setText(str(upload.get("speed_mbps")))
+        else:
+            self.upload_value.setText("--")
+        self._refresh_speed_quality(ping, data)
+        self._apply_server_info(data.get("server"))
+        self._refresh_speed_readout()
+        self.speed_state_pill.setText("上次结果")
+        self.speed_state_pill.set_tone("dim")
+        self.speed_btn.setText("重新测试")
+        self.speed_foot_label.setText("显示上次测速结果，点击「重新测试」更新")
 
     def _on_speed_mode_changed(self, index):
         self._speed_mode = index
@@ -411,7 +565,19 @@ class SpeedPageMixin:
             lines.append(f"上传：{upload.get('speed_mbps', '--')} Mbps")
         if ping.get("success"):
             lines.append(f"延迟：{ping.get('avg_latency', '--')} ms"
-                         f"（P95 {ping.get('p95', '--')} ms）")
+                         f"（P95 {ping.get('p95', '--')} ms · "
+                         f"抖动 {ping.get('jitter_ms', '--')} ms）")
+        server = results.get("server") or {}
+        if server.get("name"):
+            lines.append(f"节点：{self._server_text(server)}")
+        egress = self._egress_text(server)
+        if egress != "--":
+            lines.append(f"出口：{egress}")
+        bufferbloat = results.get("bufferbloat") or {}
+        if bufferbloat.get("grade") not in (None, "", "unknown"):
+            lines.append(
+                f"缓冲膨胀：{bufferbloat.get('grade')}"
+                f"（满载 +{bufferbloat.get('added_ms', '--')} ms）")
         lines.append(f"时间：{datetime.now():%Y-%m-%d %H:%M}")
         text = "\n".join(lines)
         try:
@@ -436,6 +602,10 @@ class SpeedPageMixin:
         from core.report import ReportDoc, ReportSection
         ping = results.get("ping") or {}
         upload = results.get("upload") or {}
+        bufferbloat = results.get("bufferbloat") or {}
+        loaded = results.get("loaded_latency") or {}
+        stability = results.get("stability") or {}
+        server = results.get("server") or {}
         sections = [
             ReportSection("下载", [f"{download.get('speed_mbps', '--')} Mbps"]),
             ReportSection("上传", [f"{upload.get('speed_mbps', '--')} Mbps"]),
@@ -445,6 +615,19 @@ class SpeedPageMixin:
                 f"抖动 {ping.get('jitter_ms', '--')} ms · "
                 f"丢包 {ping.get('loss_rate', '--')}%"]),
         ]
+        if server.get("name"):
+            sections.append(ReportSection("测速节点", [
+                self._server_text(server),
+                f"出口 {self._egress_text(server)}",
+            ]))
+        if bufferbloat.get("grade") not in (None, "", "unknown"):
+            sections.append(ReportSection("链路质量", [
+                f"缓冲膨胀 {bufferbloat.get('grade')} · "
+                f"满载附加延迟 {bufferbloat.get('added_ms', '--')} ms"
+                f"（空闲 P50 {loaded.get('idle_p50', '--')} ms）",
+                f"稳定性 {stability.get('cv', '--')} CV"
+                f"（{stability.get('grade', '--')}）",
+            ]))
         doc = ReportDoc(
             kind="speed",
             title="网速测试报告",
@@ -469,14 +652,16 @@ class SpeedPageMixin:
     # ---------------------------------------------------------------- 测速流程
     def _start_speed_test(self):
         """开始测速"""
+        if worker_running(getattr(self, "_speed_worker", None)):
+            self._set_status("测速正在进行中，请稍候", "warn")
+            return
         self.logger.info("开始网速测试")
         self.speed_btn.setEnabled(False)
         self.speed_btn.setText("测速中...")
         self.speed_cancel_btn.setEnabled(True)
         self.speed_cancel_btn.show()
-        self.speed_progress.show()
-        self.speed_progress.setValue(0)
         self.speed_state_pill.setText("测速中")
+        self.speed_state_pill.set_tone("warn")
         self.speed_foot_label.setText("正在测速...")
         self.net_dn_label.show()
         self.net_up_label.show()
@@ -490,39 +675,64 @@ class SpeedPageMixin:
         for value_label in (self.download_value, self.upload_value,
                             self.ping_value):
             self._style_value(value_label, theme.TEXT_MAIN)
-        self._refresh_speed_quality({})
+        self._refresh_speed_quality({}, {})
         self._refresh_speed_readout()
 
         self._set_status("正在进行网速测试...")
         self._live_style_dl = False
         self._live_style_up = False
+        self._chart_dl.clear()
+        self._chart_up.clear()
+        self._chart_scale = 100.0
+        self._gauge_scale = {"download": 1000.0, "upload": 1000.0}
+        self.speed_chart.set_series([], [])
+        self.speed_chart.hide()
+        self.server_value.setText("探测中…")
+        self.egress_value.setText("--")
 
-        self.worker = SpeedTestWorker()
-        self._speed_worker = self.worker
-        self.worker.progress.connect(self._on_speed_progress)
-        self.worker.status.connect(self._on_speed_status)
-        self.worker.live.connect(self._on_speed_live)
-        self.worker.upline.connect(self._on_speed_uplive)
-        self.worker.done.connect(self._on_speed_finished)
-        self._start_worker(self.worker)
+        worker = SpeedTestWorker()
+        self._speed_worker = worker
+        worker.status.connect(self._on_speed_status)
+        worker.live.connect(self._on_speed_live)
+        worker.upline.connect(self._on_speed_uplive)
+        worker.done.connect(self._on_speed_finished)
+        self._start_worker(worker)
 
     def _cancel_speed_test(self):
         """用户主动取消测速：通知后台线程在下一个检查点退出。"""
         worker = getattr(self, "_speed_worker", None)
-        if isinstance(worker, SpeedTestWorker) and worker.isRunning():
+        if isinstance(worker, SpeedTestWorker) and worker_running(worker):
             worker.cancel()
             self.speed_cancel_btn.setEnabled(False)
             self.speed_btn.setText("正在取消...")
             self._set_status("正在取消测速...")
 
-    def _on_speed_progress(self, percent):
-        """测速进度更新"""
-        self.speed_progress.setValue(percent)
-
     def _on_speed_status(self, text):
         """测速状态更新"""
         self.speed_status_label.setText(text)
         self.speed_foot_label.setText(text)
+
+    def _push_chart(self, value, upload=False):
+        """把一次实时采样写进曲线；满刻度随峰值自动放大。"""
+        series = self._chart_up if upload else self._chart_dl
+        try:
+            series.append(max(0.0, float(value)))
+        except (TypeError, ValueError):
+            return
+        peak = max(max(self._chart_dl, default=0.0),
+                   max(self._chart_up, default=0.0), 1.0)
+        if peak > self._chart_scale * 0.85:
+            self._chart_scale = self._nice_scale(peak * 1.1)
+        down = [min(1.0, item / self._chart_scale) for item in self._chart_dl]
+        up = [min(1.0, item / self._chart_scale) for item in self._chart_up]
+        self.speed_chart.set_series(down, up)
+        self.speed_chart.show()
+
+    def _bump_gauge_scale(self, mode, value):
+        scale = self._gauge_scale.get(mode, 1000.0)
+        if value > scale * 0.8:
+            scale = self._gauge_scale[mode] = self._nice_scale(value * 1.15)
+        return scale
 
     def _on_speed_live(self, mbps):
         """实时显示当前瞬时下载速度"""
@@ -530,9 +740,11 @@ class SpeedPageMixin:
         if not self._live_style_dl:
             self._live_style_dl = True
             self._style_value(self.download_value, theme.MINT)
+        self._push_chart(mbps, upload=False)
         if self._speed_mode == 0:
             self.speed_gauge.value_label.setText(f"{mbps:.1f}")
-            self.speed_gauge.set_value(mbps, 600)
+            self.speed_gauge.set_value(
+                mbps, self._bump_gauge_scale("download", mbps))
             self.speed_gauge.pill.setText("实时采样中")
 
     def _on_speed_uplive(self, mbps):
@@ -541,9 +753,11 @@ class SpeedPageMixin:
         if not self._live_style_up:
             self._live_style_up = True
             self._style_value(self.upload_value, theme.MINT)
+        self._push_chart(mbps, upload=True)
         if self._speed_mode == 1:
             self.speed_gauge.value_label.setText(f"{mbps:.1f}")
-            self.speed_gauge.set_value(mbps, 600)
+            self.speed_gauge.set_value(
+                mbps, self._bump_gauge_scale("upload", mbps))
             self.speed_gauge.pill.setText("实时上传采样中")
 
     def _fmt_rate(self, bps):
@@ -594,33 +808,54 @@ class SpeedPageMixin:
         self._refresh_home_metrics()
 
     def _on_speed_finished(self, results):
-        """测速完成（结果为空表示任务失败）"""
+        """测速完成（结果为空表示任务失败或被取消）"""
         self.speed_btn.setEnabled(True)
         self.speed_btn.setText("重新测试")
         self.speed_cancel_btn.hide()
-        self.speed_progress.hide()
         self.speed_status_label.hide()
         self.net_dn_label.hide()
         self.net_up_label.hide()
 
-        self._speed_results = results or {}
-        if not results:
-            self.speed_state_pill.setText("测速失败")
-            self.speed_foot_label.setText("测速未完成，请重试")
-            self._refresh_speed_readout()
-            self._set_status("测速未完成，请重试")
-            return
+        worker = getattr(self, "_speed_worker", None)
+        cancelled = bool(getattr(worker, "was_cancelled", False))
+        error = str(getattr(worker, "error_message", "") or "")
+        self._speed_worker = None
 
-        if results.get("cancelled"):
-            self.speed_state_pill.setText("已取消")
+        self._speed_results = results or {}
+        if cancelled or not results:
+            if cancelled:
+                self.speed_state_pill.setText("已取消")
+                self.speed_state_pill.set_tone("warn")
+                self.speed_foot_label.setText("测速已取消")
+                self._set_status("测速已取消", "warn")
+            else:
+                message = f"测速失败：{error or '未知错误'}"
+                self.speed_state_pill.setText("测速失败")
+                self.speed_state_pill.set_tone("error")
+                self.speed_foot_label.setText(message)
+                self._set_status(message, "error", 6000)
+                self._notify(message, "error")
             for value_label in (self.download_value, self.upload_value,
                                 self.ping_value):
                 value_label.setText("--")
                 self._style_value(value_label, theme.TEXT_MAIN)
-            self._refresh_speed_quality({})
+            self._refresh_speed_quality({}, {})
+            self._apply_server_info({})
+            self._refresh_speed_readout()
+            return
+
+        if results.get("cancelled"):
+            self.speed_state_pill.setText("已取消")
+            self.speed_state_pill.set_tone("warn")
+            for value_label in (self.download_value, self.upload_value,
+                                self.ping_value):
+                value_label.setText("--")
+                self._style_value(value_label, theme.TEXT_MAIN)
+            self._refresh_speed_quality({}, {})
+            self._apply_server_info({})
             self.speed_foot_label.setText("测速已取消")
             self._refresh_speed_readout()
-            self._set_status("测速已取消")
+            self._set_status("测速已取消", "warn")
             self.logger.info("网速测试已取消")
             return
 
@@ -654,26 +889,38 @@ class SpeedPageMixin:
             self.upload_value.setText("不可测")
             self._style_value(self.upload_value, theme.WARNING)
 
-        self._refresh_speed_quality(ping_result)
+        self._refresh_speed_quality(ping_result, results)
+        self._apply_server_info(results.get("server"))
         self._refresh_speed_readout()
 
         duration = download_result.get("duration_s")
-        traffic = download_result.get("downloaded_kb")
+        total_kb = results.get("traffic_bytes")
+        if isinstance(total_kb, (int, float)) and total_kb:
+            total_kb = total_kb / 1024.0
+        traffic = total_kb or download_result.get("downloaded_kb")
         parts = []
         if duration is not None:
             parts.append(f"耗时 {float(duration):.1f} s")
         if traffic is not None:
             parts.append(f"已用流量 {self._fmt_traffic(traffic)}")
-        self.speed_foot_label.setText(" · ".join(parts) or "耗时 -- · 已用流量 --")
+        jitter = ping_result.get("jitter_ms")
+        if isinstance(jitter, (int, float)):
+            parts.append(f"抖动 {jitter:.1f} ms")
+        bufferbloat = results.get("bufferbloat") or {}
+        grade = bufferbloat.get("grade")
+        if grade not in (None, "", "unknown"):
+            parts.append(f"缓冲膨胀 {grade}")
+        self.speed_foot_label.setText(
+            " · ".join(parts) or "耗时 -- · 已用流量 --")
 
         self.speed_state_pill.setText("测试完成")
-        self._set_status("测速完成")
+        self.speed_state_pill.set_tone("ok")
+        self._set_status("测速完成", "ok")
         try:
             self._notify("测速完成", "ok")
         except Exception:
             pass
-        try:
-            self.state.publish("speed", results)
-        except Exception:
-            self.cache.save_result("speed", results)
+        # AppState.publish 内部已处理写盘失败并发出 save_failed 信号，
+        # 这里不再做二次兜底，避免重复写盘与静默吞错。
+        self.state.publish("speed", results)
         self._refresh_speed_history()

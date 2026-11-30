@@ -14,6 +14,7 @@
 """
 
 import json
+import http.client
 import os
 import random
 import re
@@ -24,17 +25,16 @@ import time
 
 from .mirror import is_mirrorable, probe_sources   # 国内镜像/多源加速
 
-CHUNK_SIZE = 256 * 1024         # 每次读取 256KB
+CHUNK_SIZE = 512 * 1024         # 每次读取 512KB
 MIN_SPLIT = 2 * 1024 * 1024     # 初始分段/动态切分阈值
 MIN_SEGMENT = 1024 * 1024       # 动态切分后单段最小剩余
-MIN_MULTI_SIZE = 4 * 1024 * 1024  # 小于 4MB 不并行
-MIRROR_MIN_SIZE = 8 * 1024 * 1024  # 小于 8MB 不做多源吞吐探测
+MIN_MULTI_SIZE = 2 * 1024 * 1024  # 小于 2MB 不并行
+MIRROR_MIN_SIZE = 4 * 1024 * 1024  # 小于 4MB 不做多源加速
 MIRROR_MAX_SOURCES = 3          # 最多同时使用的源（不含原始地址兜底）
 DEFAULT_CONNECTIONS = 8         # 默认最大并发连接数
-START_CONNECTIONS = 4           # 起始并发
 MAX_CONNECTIONS_CAP = 16        # 硬上限
-PROBE_TIMEOUT = 6               # HEAD/Range 探测超时
-REQUEST_TIMEOUT = 15            # 下载连接读超时
+PROBE_TIMEOUT = 4               # HEAD/Range 探测超时
+REQUEST_TIMEOUT = 8             # 下载连接读超时（暂停/取消时更快放手）
 MAX_RETRY = 3                   # 瞬态错误自动重试次数
 RETRY_BASE = 0.5                # 退避基数（秒）
 USER_AGENT = "Mozilla/5.0 NetHelper/1.0"
@@ -42,11 +42,14 @@ IDLE_TIMEOUT = 45               # 全局无任何字节增长的中止时间
 LOW_SPEED_WINDOW = 6.0          # 慢连接统计窗口
 LOW_SPEED_BYTES = 8 * 1024      # 窗口内不足该字节数视为慢连接
 STALL_KILL = 8.0                # 单条连接无任何进展的掐断时间
-RAMP_INTERVAL = 2.0             # 每 2 秒评估一次是否提速
-RAMP_MIN_GAIN = 0.10            # 提速后速度至少提升 10% 才继续加线程
-RAMP_MIN_REMAIN = 4 * 1024 * 1024  # 剩余量不足 4MB 不再加线程
 SOURCE_COOLDOWN = 30.0          # 429/503 源的冷却时间
 MAX_SEGMENT_FAILS = 3           # 同一段连续失败次数上限
+MIRROR_WARMUP = 3.0             # 先观察原站，再决定是否启用镜像
+MIRROR_TRIGGER_SPEED = 512 * 1024    # 低于该吞吐才启用镜像
+MIRROR_FAST_SPEED = 2 * 1024 * 1024  # 原站已够快时忽略镜像探测结果
+CANCEL_JOIN_BUDGET = 1.2        # 取消后等待工作线程退出的总预算
+STALL_BACKOFF = 5.0             # 完全无进展多久后降低并发重试
+RECOVER_INTERVAL = 8.0          # 稳定有进展多久后尝试恢复一条连接
 
 
 class DownloadError(Exception):
@@ -63,6 +66,10 @@ class _SlowConnection(Exception):
 
 class _StreamClosed(Exception):
     """连接提前结束，需要从当前偏移重连"""
+
+
+class _Cancelled(Exception):
+    """用户在探测/启动阶段取消"""
 
 
 def is_private_host(host):
@@ -211,7 +218,13 @@ class Downloader:
         self._sources = [self.url]   # 可用下载源（原始地址/镜像）
         self._source_bad = [False]   # 永久失效
         self._source_cool = [0.0]    # 429/503 冷却截止时间
+        self._source_speed = [1.0]   # 每个源的实测吞吐（字节/秒），用于加权
+        self._source_pick = [0]      # 每个源已被分配的分片数
         self._source_rr = 0          # 轮询指针
+        self._conn_limit = self.max_conn   # 当前有效并发（卡住时会自动降）
+        self._backoff_count = 0      # 连续降并发的次数（供 UI 提示）
+        self._last_backoff = 0.0
+        self._recover_at = 0.0
         self._single_url = self.url
         self._single_mode = False
         self._fallback = threading.Event()   # 所有源都不支持 Range 时置位
@@ -228,15 +241,39 @@ class Downloader:
         self._threads = []
         self._state_timer = 0.0
 
-        self._ramp_base_speed = None
-        self._ramp_stopped = False
+        # 镜像：后台探测结果 + 预热后是否已决策
+        self._mirror_thread = None
+        self._mirror_results = None
+        self._mirror_pending = False
+        self._mirror_decided = False
+        self._mirror_started = 0.0
+        self._recent_speed = 0.0
+        self._mirror_lock = threading.Lock()
+        self._last_worker_error = ""
 
     # ---------- 探测 ----------
-    def probe(self):
+    def _probe_gate(self):
+        """探测阶段也响应暂停/取消，避免“点了暂停还在后台跑”。"""
+        while self.is_paused() and not self._cancel.is_set():
+            self._wake.wait(0.2)
+            self._wake.clear()
+        if self._cancel.is_set():
+            raise _Cancelled()
+
+    def probe(self, cancel=None):
         """探测资源信息：total_size / supports_range / filename。失败抛 DownloadError"""
-        info = self._head_probe()
+        cancel = cancel or self._cancel
+        if cancel.is_set():
+            raise _Cancelled()
+        self._probe_gate()
+        info = self._head_probe(cancel)
+        if cancel.is_set():
+            raise _Cancelled()
         if info is None or not info["supports_range"] or info["length"] <= 0:
-            ranged = self._range_probe()
+            self._probe_gate()
+            ranged = self._range_probe(cancel)
+            if cancel.is_set():
+                raise _Cancelled()
             if ranged is not None:
                 if info is None:
                     info = ranged
@@ -249,21 +286,31 @@ class Downloader:
             raise DownloadError("无法访问下载地址，请检查链接是否有效")
         return self._apply_info(info)
 
-    def _head_probe(self):
+    def _head_probe(self, cancel=None):
         import urllib.request
+        cancel = cancel or self._cancel
+        if cancel.is_set():
+            raise _Cancelled()
         try:
             req = urllib.request.Request(
                 self.url, method="HEAD",
                 headers={"User-Agent": USER_AGENT,
                          "Accept-Encoding": "identity"})
             with open_url(req, PROBE_TIMEOUT) as resp:
+                if cancel.is_set():
+                    raise _Cancelled()
                 return self._info_from_resp(resp)
+        except _Cancelled:
+            raise
         except Exception:
             return None
 
-    def _range_probe(self):
+    def _range_probe(self, cancel=None):
         """HEAD 不支持/失败时，用 Range: bytes=0-0 请求一个字节判断是否支持分段"""
         import urllib.request
+        cancel = cancel or self._cancel
+        if cancel.is_set():
+            raise _Cancelled()
         try:
             req = urllib.request.Request(
                 self.url,
@@ -271,7 +318,11 @@ class Downloader:
                          "Accept-Encoding": "identity",
                          "Range": "bytes=0-0"})
             with open_url(req, PROBE_TIMEOUT) as resp:
+                if cancel.is_set():
+                    raise _Cancelled()
                 return self._info_from_resp(resp, ranged=(resp.status == 206))
+        except _Cancelled:
+            raise
         except Exception:
             return None
 
@@ -313,26 +364,38 @@ class Downloader:
             appended = os.path.exists(self.filepath)
         return appended
 
-    def _resolve_sources(self):
-        """探测原始地址；失败或可镜像时再实测镜像，填充 self._sources。"""
+    def _reset_source_pool(self):
         self._sources = [self.url]
         self._source_bad = [False]
         self._source_cool = [0.0]
+        self._source_speed = [1.0]
+        self._source_pick = [0]
+        self._source_rr = 0
+
+    def _resolve_sources(self):
+        """探测原始地址；可镜像源在后台测速，预热后再决定是否并入。"""
+        self._reset_source_pool()
         try:
             appended = self.probe()
             probed = True
+            self.probed = True
+        except _Cancelled:
+            raise
         except DownloadError:
             appended, probed = False, False
 
         if probed:
             if (self.mirror and is_mirrorable(self.orig_url)
                     and self.total_size >= MIRROR_MIN_SIZE):
-                self._rank_mirrors(self.total_size)
+                self._start_mirror_discovery()
             return appended
 
-        # 原始地址打不开：尝试镜像
+        # 原始地址打不开：镜像探测成为启动必经路径（等待结果）
         if self.mirror and is_mirrorable(self.orig_url):
-            best = self._rank_mirrors(None)
+            try:
+                best = self._rank_mirrors(None)
+            except _Cancelled:
+                raise
             if best is not None:
                 info = {
                     "length": best.total,
@@ -343,14 +406,35 @@ class Downloader:
                 self._apply_info(info)
                 self.probed = True
                 return False
+            if self._cancel.is_set():
+                raise _Cancelled()
         raise DownloadError("无法访问下载地址，请检查链接是否有效")
 
-    def _rank_mirrors(self, require_total):
-        """实测镜像吞吐，选出最优源列表；返回最优 Source 或 None。"""
-        try:
-            ranked = probe_sources(self.orig_url)
-        except Exception:
-            ranked = []
+    def _start_mirror_discovery(self):
+        """后台实测镜像，不阻塞下载启动；结果交给监督线程按速度决定是否采用。"""
+        if self._mirror_thread is not None or self._mirror_decided:
+            return
+        self._mirror_pending = True
+        self._mirror_results = None
+        self._mirror_started = time.monotonic()
+
+        def discover():
+            try:
+                ranked = probe_sources(self.orig_url, cancel=self._cancel)
+            except Exception:
+                ranked = []
+            if self._cancel.is_set():
+                return
+            with self._mirror_lock:
+                self._mirror_results = list(ranked or [])
+            self._wake.set()
+
+        self._mirror_thread = threading.Thread(
+            target=discover, daemon=True, name="netdl-mirrors")
+        self._mirror_thread.start()
+
+    @staticmethod
+    def _select_ranked(ranked, require_total):
         usable = [
             s for s in ranked
             if s.supports_range and (require_total is None or s.total == require_total)
@@ -359,33 +443,108 @@ class Downloader:
             usable = [s for s in ranked if s.supports_range]
         if not usable and require_total is None:
             usable = ranked          # 全都不支持 Range 时至少保留一个可流式读取的源
+        return usable
+
+    def _rank_mirrors(self, require_total):
+        """实测镜像吞吐，选出最优源列表；返回最优 Source 或 None。"""
+        try:
+            ranked = probe_sources(self.orig_url, cancel=self._cancel)
+        except Exception:
+            ranked = []
+        if self._cancel.is_set():
+            raise _Cancelled()
+        usable = self._select_ranked(ranked, require_total)
         if not usable:
+            self._mirror_decided = True
+            self._mirror_pending = False
             return None
 
-        urls = []
+        urls, speeds = [], []
         for s in usable[:MIRROR_MAX_SOURCES]:
             if s.url not in urls:
                 urls.append(s.url)
+                speeds.append(max(1.0, float(s.speed_bps)))
         # 原始地址只有实测可用时才保留为兜底，避免把死源轮询给分块
         probed_urls = {s.url for s in ranked}
         if self.orig_url not in urls and self.orig_url in probed_urls:
+            orig_speed = next(
+                (float(s.speed_bps) for s in ranked if s.url == self.orig_url),
+                1.0)
             urls.append(self.orig_url)
-        self._sources = urls
-        self._source_bad = [False] * len(urls)
-        self._source_cool = [0.0] * len(urls)
-        self._source_rr = 0
-        mirrors = [u for u in urls if u != self.orig_url]
-        self.mirror_used = bool(mirrors)
-        self.mirror_source = mirrors[0] if mirrors else None
+            speeds.append(max(1.0, orig_speed))
+        with self._lock:
+            self._sources = urls
+            self._source_bad = [False] * len(urls)
+            self._source_cool = [0.0] * len(urls)
+            self._source_speed = speeds
+            self._source_pick = [0] * len(urls)
+            self._source_rr = 0
+            mirrors = [u for u in urls if u != self.orig_url]
+            self.mirror_used = bool(mirrors)
+            self.mirror_source = mirrors[0] if mirrors else None
+            self._mirror_decided = True
+            self._mirror_pending = False
         return usable[0]
+
+    def _merge_mirror_ranked(self, ranked, per_conn_speed):
+        """把后台测速结果追加到源池；原站保留，但按实测速度降权。"""
+        with self._mirror_lock:
+            results = list(ranked or [])
+        usable = [
+            s for s in self._select_ranked(results, None)
+            if s.supports_range and s.url != self.orig_url
+        ]
+        added = []
+        with self._lock:
+            for s in usable[:MIRROR_MAX_SOURCES]:
+                if s.url in self._sources:
+                    continue
+                self._sources.append(s.url)
+                self._source_bad.append(False)
+                self._source_cool.append(0.0)
+                self._source_speed.append(max(1.0, float(s.speed_bps)))
+                self._source_pick.append(0)
+                added.append(s.url)
+            if added:
+                self._source_speed[0] = max(1.0, float(per_conn_speed or 1.0))
+                self.mirror_used = True
+                self.mirror_source = added[0]
+        self._mirror_decided = True
+        self._mirror_pending = False
+        if added:
+            self._wake.set()
+        return bool(added)
+
+    def _maybe_decide_mirrors(self, now, speed):
+        """原站预热完成后：慢才并入镜像，已经够快就直接丢弃探测结果。"""
+        if (not self._mirror_pending or self._mirror_decided
+                or self._single_mode or self.is_paused()):
+            return
+        if now - self._mirror_started < MIRROR_WARMUP:
+            return
+        if speed >= MIRROR_FAST_SPEED or speed >= MIRROR_TRIGGER_SPEED:
+            self._mirror_decided = True
+            self._mirror_pending = False
+            return
+        with self._mirror_lock:
+            ranked = self._mirror_results
+        if ranked is None:
+            return
+        self._mirror_decided = True
+        if self.total_size < MIRROR_MIN_SIZE:
+            self._mirror_pending = False
+            return
+        workers = max(1, self.active_workers)
+        self._merge_mirror_ranked(ranked, speed / workers)
+
 
     # ---------- 分段 ----------
     def _initial_count(self):
         total = self.total_size
         if total < MIN_MULTI_SIZE:
             return 1
-        n = min(START_CONNECTIONS, self.max_conn, max(1, total // MIN_SPLIT))
-        return max(1, n)
+        # 按用户设置直接起步；每段至少 1MB，避免小文件被切成碎片
+        return max(1, min(self.max_conn, total // MIN_SEGMENT))
 
     def _init_segments(self):
         total = self.total_size
@@ -420,41 +579,37 @@ class Downloader:
         self._segs.append(_Segment(cut, old_end))
         self._wake.set()
 
-    def _request_split(self, count):
-        with self._lock:
-            for _ in range(count):
-                if len(self._live) >= self.max_conn:
-                    return
-                best = None
-                best_remain = 0
-                for seg in self._segs:
-                    if seg.dead or seg.pos > seg.end or seg.split_at is not None:
-                        continue
-                    if seg.thread is None or not seg.thread.is_alive():
-                        continue
-                    remain = seg.end - seg.pos + 1
-                    if remain >= MIN_SPLIT and remain > best_remain:
-                        best, best_remain = seg, remain
-                if best is None:
-                    return
-                cut = best.pos + best_remain // 2
-                if cut - best.pos < MIN_SEGMENT or best.end - cut + 1 < MIN_SEGMENT:
-                    return
-                best.split_at = cut
-                self._wake.set()
-
     # ---------- 下载源选择 ----------
     def _pick_source_locked(self):
         n = len(self._sources)
         if n == 0:
             return -1
+        if len(self._source_speed) < n:
+            self._source_speed.extend([1.0] * (n - len(self._source_speed)))
+        if len(self._source_pick) < n:
+            self._source_pick.extend([0] * (n - len(self._source_pick)))
         now = time.monotonic()
-        for _ in range(n):
-            idx = self._source_rr % n
-            self._source_rr += 1
-            if not self._source_bad[idx] and self._source_cool[idx] <= now:
-                return idx
-        return -1
+        usable = [
+            idx for idx in range(n)
+            if not self._source_bad[idx] and self._source_cool[idx] <= now
+        ]
+        if not usable:
+            return -1
+        speeds = [max(1.0, self._source_speed[i]) for i in usable]
+        # 吞吐接近时保持原有轮询；差距明显时按“速度 / 已分配次数”加权，
+        # 让快源承担更多新分片（参考 aria2/Gopeed 的多源调度）。
+        if max(speeds) <= min(speeds) * 1.2:
+            for _ in range(n):
+                idx = self._source_rr % n
+                self._source_rr += 1
+                if not self._source_bad[idx] and self._source_cool[idx] <= now:
+                    return idx
+            return -1
+        best = max(
+            usable,
+            key=lambda i: (self._source_speed[i] / (1 + self._source_pick[i]), -i))
+        self._source_pick[best] += 1
+        return best
 
     def _has_usable_source_locked(self):
         now = time.monotonic()
@@ -480,16 +635,29 @@ class Downloader:
 
         timeout 为可选的整段下载上限（秒），None 表示不限制总时长；
         另有 IDLE_TIMEOUT 停滞看门狗：长时间无任何字节增长会主动中止并保留续传进度。
+        用户主动暂停期间不触发停滞看门狗。
         """
-        self._cancel.clear()
-        self._pause.set()
+        # 不在这里清空 _cancel/_pause：用户可能在 QThread 启动前就点了取消/暂停，
+        # 清空事件会让这次操作被静默丢弃。
+        if self._cancel.is_set():
+            return self
         self._fallback.clear()
         self._single_mode = False
         self._wake.clear()
-        self._ramp_base_speed = None
-        self._ramp_stopped = False
+        self._mirror_pending = False
+        self._mirror_decided = False
+        self._mirror_results = None
+        self._mirror_started = 0.0
+        self._recent_speed = 0.0
+        self._conn_limit = self.max_conn
+        self._backoff_count = 0
+        self._last_backoff = 0.0
+        self._recover_at = 0.0
 
-        self._resolve_sources()
+        try:
+            self._resolve_sources()
+        except _Cancelled:
+            return self
         if self._cancel.is_set():
             return self
         self.state_path = self.filepath + ".netmeta.json"
@@ -498,18 +666,32 @@ class Downloader:
             self.completed = True
             return self
 
+        # 续传前提：目标文件已存在且大小与资源一致。文件被删除/截断后
+        # 不能信任旧的 .netmeta.json，否则会把零填充文件当成下载完成。
+        try:
+            existing_size = (os.path.getsize(self.filepath)
+                             if os.path.exists(self.filepath) else -1)
+        except OSError:
+            existing_size = -1
+        can_resume = (self.total_size > 0
+                      and existing_size == self.total_size)
+
         # 预创建目标文件；已存在的同尺寸文件不能截断，否则续传会丢数据
-        exists = (os.path.exists(self.filepath)
-                  and self.total_size > 0
-                  and os.path.getsize(self.filepath) == self.total_size)
-        with open(self.filepath, "r+b" if exists else "w+b") as f:
+        with open(self.filepath, "r+b" if can_resume else "w+b") as f:
             if self.total_size > 0:
                 f.truncate(self.total_size)
 
-        if not (self.total_size > 0 and self._load_resume()):
-            self._init_segments()
-        else:
+        if can_resume and self._load_resume():
             self._recount_locked()
+        else:
+            if not can_resume:
+                # 过期/失效的续传状态直接清理，避免下次误用
+                try:
+                    if self.state_path and os.path.exists(self.state_path):
+                        os.remove(self.state_path)
+                except OSError:
+                    pass
+            self._init_segments()
 
         self._spawn_pending()
 
@@ -518,7 +700,10 @@ class Downloader:
         last_progress = started
         last_sample_t = started
         last_sample_done = self.done_bytes
-        next_ramp = started + RAMP_INTERVAL
+        was_paused = False
+        resume_grace_until = 0.0
+        stall_started = 0.0
+        recover_at = 0.0
 
         while True:
             now = time.monotonic()
@@ -531,27 +716,75 @@ class Downloader:
             if self._cancel.is_set():
                 break
 
+            # 用户暂停：不计入停滞时间，等待继续；连接已在 pause() 中关闭
+            if self.is_paused():
+                was_paused = True
+                stall_started = 0.0
+                recover_at = 0.0
+                last_done, last_progress = done, now
+                last_sample_t, last_sample_done = now, done
+                with self._lock:
+                    for seg in self._segs:
+                        if seg.pos <= seg.end:
+                            seg.last_t = now
+                self._maybe_save_state()
+                self._wake.wait(0.2)
+                self._wake.clear()
+                continue
+
+            if was_paused:
+                # 恢复后要重新建连，给一个短暂的宽限期，避免被停滞看门狗误杀
+                was_paused = False
+                stall_started = 0.0
+                recover_at = 0.0
+                last_done, last_progress = done, now
+                last_sample_t, last_sample_done = now, done
+                resume_grace_until = now + max(2.0, REQUEST_TIMEOUT / 2.0)
+
             self._spawn_pending()
+            self._steal_idle_segments()
 
             if done != last_done:
                 last_done, last_progress = done, now
+                stall_started = 0.0
+                if self._conn_limit < self.max_conn:
+                    if recover_at == 0.0:
+                        recover_at = now + RECOVER_INTERVAL
+                    elif now >= recover_at:
+                        self._conn_limit = min(
+                            self.max_conn, self._conn_limit + 1)
+                        recover_at = now + RECOVER_INTERVAL
+                        self._wake.set()
+            else:
+                if stall_started == 0.0:
+                    stall_started = now
+                elif (now - stall_started >= STALL_BACKOFF
+                      and now - self._last_backoff >= STALL_BACKOFF
+                      and self._conn_limit > 1 and self._live):
+                    # 长时间 0 字节：先主动断开，再降并发重试（很多站点会
+                    # 限制单 IP 的连接数，8 条全挂时降到 4/2/1 往往能恢复）
+                    self._conn_limit = max(1, self._conn_limit // 2)
+                    self._backoff_count += 1
+                    self._last_backoff = now
+                    recover_at = 0.0
+                    self._close_active()
+                    self._wake.set()
+
             if timeout is not None and now - started > timeout:
                 self._abort_download("下载超时，进度已保存")
                 break
-            if now - last_progress > IDLE_TIMEOUT:
+            if (stall_started and now - stall_started > IDLE_TIMEOUT
+                    and now >= resume_grace_until):
                 self._abort_download("下载停滞，进度已保存")
                 break
 
-            # 每秒采样速度，按 2 秒节拍决定是否继续加线程
+            # 每秒采样一次吞吐：用于镜像启用决策，避免复用 0 值误判
             dt = now - last_sample_t
-            speed = 0.0
             if dt >= 1.0:
-                speed = max(0.0, (done - last_sample_done) / dt)
+                self._recent_speed = max(
+                    0.0, (done - last_sample_done) / dt)
                 last_sample_t, last_sample_done = now, done
-            if (now >= next_ramp and not self._single_mode
-                    and not self._ramp_stopped):
-                next_ramp = now + RAMP_INTERVAL
-                self._consider_ramp(speed)
+            self._maybe_decide_mirrors(now, self._recent_speed)
 
             self._kill_stalled(now)
             self._maybe_save_state()
@@ -576,33 +809,53 @@ class Downloader:
         # 用户主动取消时立即落盘进度，下次「开始下载」可接着续传
         if self._cancel.is_set() and not self.completed:
             self._close_active()
-            for t in list(self._threads):
-                if t.is_alive():
-                    t.join(0.5)
+            self._join_workers()
             self._save_state_quiet()
         elif self.completed:
             self._close_active()
-            for t in list(self._threads):
-                if t.is_alive():
-                    t.join(0.5)
+            self._join_workers()
         return self
 
-    def _consider_ramp(self, speed):
-        with self._lock:
-            live = len(self._live)
-            largest = 0
-            for seg in self._segs:
-                if seg.pos <= seg.end:
-                    largest = max(largest, seg.end - seg.pos + 1)
-        if live >= self.max_conn or largest < RAMP_MIN_REMAIN:
-            self._ramp_stopped = True
+    def _join_workers(self):
+        """取消/完成收尾：总预算内等待线程退出，避免 16 线程逐個 join 拖慢。"""
+        deadline = time.monotonic() + CANCEL_JOIN_BUDGET
+        for t in list(self._threads):
+            if not t.is_alive():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(remaining)
+
+    def _steal_idle_segments(self):
+        """有空闲连接时切走最大活动分片的后半段（work stealing）。"""
+        if self._single_mode:
             return
-        if self._ramp_base_speed is not None:
-            if speed < self._ramp_base_speed * (1 + RAMP_MIN_GAIN):
-                self._ramp_stopped = True
+        with self._lock:
+            if len(self._live) >= self._conn_limit:
                 return
-        self._request_split(min(2, self.max_conn - live))
-        self._ramp_base_speed = speed
+            pending = any(
+                not seg.dead and seg.pos <= seg.end and idx not in self._live
+                for idx, seg in enumerate(self._segs))
+            if pending:
+                return          # 还有未启动的分片，交给 _spawn_pending
+            best = None
+            best_remain = 0
+            for seg in self._segs:
+                if (seg.dead or seg.pos > seg.end
+                        or seg.split_at is not None
+                        or seg.thread is None or not seg.thread.is_alive()):
+                    continue
+                remain = seg.end - seg.pos + 1
+                if remain >= MIN_SPLIT and remain > best_remain:
+                    best, best_remain = seg, remain
+            if best is None:
+                return
+            cut = best.pos + best_remain // 2
+            if cut - best.pos < MIN_SEGMENT or best.end - cut + 1 < MIN_SEGMENT:
+                return
+            best.split_at = cut
+        self._wake.set()
 
     def _spawn_pending(self):
         to_start = []
@@ -621,7 +874,7 @@ class Downloader:
                 to_start.append(t)
             else:
                 for idx, seg in enumerate(self._segs):
-                    if len(self._live) >= self.max_conn:
+                    if len(self._live) >= self._conn_limit:
                         break
                     if seg.dead or seg.pos > seg.end or idx in self._live:
                         continue
@@ -671,10 +924,13 @@ class Downloader:
         except _RangeNotSupported:
             self._enter_single_mode(seg)
         except (urllib.error.URLError, OSError, socket.timeout,
-                ValueError, _SlowConnection):
+                http.client.HTTPException, ValueError, _SlowConnection) as exc:
+            # 单条连接的瞬态错误交给监督线程重派区间；只有持续无法推进
+            # 到 IDLE_TIMEOUT 才由看门狗中止，避免一次磁盘/网络抖动就让
+            # 整个任务变成“错误但仍在运行”的不可控状态。
             with self._lock:
-                if not self.error and not self._cancel.is_set():
-                    self.error = "下载连接中断"
+                if not self._cancel.is_set():
+                    self._last_worker_error = str(exc) or type(exc).__name__
         finally:
             with self._lock:
                 self._live.pop(idx, None)
@@ -722,9 +978,12 @@ class Downloader:
                     seg.fails += 1
                 return
             except (urllib.error.HTTPError, urllib.error.URLError,
-                    OSError, socket.timeout, ValueError, _StreamClosed) as e:
+                    OSError, socket.timeout, http.client.HTTPException,
+                    ValueError, _StreamClosed) as e:
                 if self._cancel.is_set() or self._fallback.is_set():
                     return
+                if self.is_paused():
+                    return       # pause() 主动关闭连接，不算失败
                 code = getattr(e, "code", None) if isinstance(e, urllib.error.HTTPError) else None
                 with self._lock:
                     seg.fails += 1
@@ -735,7 +994,6 @@ class Downloader:
                     return
                 if code in (429, 503):
                     self._fail_source(src, cooldown=True)
-                    self._ramp_stopped = True
                     with self._lock:
                         seg.src = -1
                     return
@@ -835,6 +1093,8 @@ class Downloader:
             self._sources = [self._single_url]
             self._source_bad = [False]
             self._source_cool = [0.0]
+            self._source_speed = [1.0]
+            self._source_pick = [0]
             self._source_rr = 0
             self.done_bytes = 0
         self._wake.set()
@@ -908,9 +1168,12 @@ class Downloader:
                     return
                 raise _StreamClosed("连接提前结束")
             except (urllib.error.URLError, OSError, socket.timeout,
-                    ValueError, _StreamClosed, _SlowConnection):
+                    http.client.HTTPException, ValueError, _StreamClosed,
+                    _SlowConnection):
                 if self._cancel.is_set():
                     return
+                if self.is_paused():
+                    return       # pause() 主动关闭连接，不算失败
                 attempt += 1
                 if attempt > MAX_RETRY:
                     raise
@@ -959,6 +1222,15 @@ class Downloader:
 
     def _load_resume(self):
         """读取 v2 续传状态；不匹配/损坏返回 False。"""
+        # 目标文件缺失或大小不符时，旧状态不可信（防止零填充文件被当成完成）
+        if not self.filepath or not os.path.exists(self.filepath):
+            return False
+        try:
+            if self.total_size > 0 and os.path.getsize(
+                    self.filepath) != self.total_size:
+                return False
+        except OSError:
+            return False
         st = self.state_path
         if not st or not os.path.exists(st):
             return False
@@ -1045,7 +1317,11 @@ class Downloader:
         self._close_active()
 
     def pause(self):
+        # 先清暂停标志，再关闭活动响应：阻塞中的 read 会立即返回/抛错，
+        # 工作线程退出后由监督线程在恢复时重新建连接续传。
         self._pause.clear()
+        self._close_active()
+        self._wake.set()
 
     def resume(self):
         self._pause.set()
@@ -1063,10 +1339,35 @@ class Downloader:
             return len(self._live)
 
     @property
+    def conn_limit(self):
+        """当前有效并发；长时间无进展时会自动降低。"""
+        return self._conn_limit
+
+    @property
+    def backoff_count(self):
+        return self._backoff_count
+
+    @property
     def active_sources(self):
         with self._lock:
             return len({s.src for s in self._segs
                         if s.src is not None and s.src >= 0 and s.pos <= s.end})
+
+    def lane_snapshot(self, limit=16):
+        """返回真实分片快照 ``([(start, pos, end)], total)``，end 为开区间。
+
+        供下载页泳道图按实际分片位置绘制；limit 控制最多展示的行数，
+        超出时只保留按起点排序的前 limit 段（不影响下载本身）。
+        """
+        with self._lock:
+            total = self.total_size
+            segments = sorted(
+                ((max(0, seg.start),
+                  min(max(seg.pos, seg.start), seg.end + 1),
+                  seg.end + 1)
+                 for seg in self._segs),
+                key=lambda item: item[0])
+        return segments[:max(1, int(limit))], total
 
     @property
     def percent(self):

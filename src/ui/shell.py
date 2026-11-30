@@ -11,16 +11,11 @@ from PySide6.QtCore import QEvent, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from core.version import __version__
 import core.theme as theme
-from core.theme import (
-    ACCENT, ACCENT_LIGHT, BG_MAIN, BG_CARD, BG_INSET, BG_RAISED,
-    SHADOW_DARK, BORDER, TEXT_MAIN, TEXT_SECONDARY, TEXT_LIGHT,
-    RADIUS_SMALL,
-)
 from ui import icons
 from ui.kit import Dot, PageHead, hline, hbox, lbl, mono, vbox
 from ui.responsive import PageScroll, ResponsiveColumns, mode_for
@@ -124,16 +119,16 @@ class NavItem(QWidget):
 
         if self._active:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#111114"))
+            painter.setBrush(QColor(theme.BG_SIDEBAR_HOVER))
             painter.drawRoundedRect(block, 9, 9)
-            painter.setPen(QPen(QColor(255, 255, 255, 13), 1))
+            painter.setPen(QPen(QColor(theme.LINE), 1))
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(block.adjusted(0, 0, -1, -1), 9, 9)
             painter.fillRect(QRect(0, (height - 16) // 2, 2, 16),
                              QColor(theme.PAPER))
         elif self._hover:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#0c0c0f"))
+            painter.setBrush(QColor(theme.BG_INSET))
             painter.drawRoundedRect(block, 9, 9)
 
         icon_color = theme.TEXT_MAIN if self._active else theme.TEXT_2
@@ -192,8 +187,7 @@ class ShellMixin:
         self.sidebar = sidebar
         sidebar.setFixedWidth(212)
         sidebar.setStyleSheet(
-            f"QFrame#sidebar {{ background: qlineargradient(x1:0, y1:0, x2:0,"
-            f" y2:1, stop:0 #08080a, stop:1 #060607);"
+            f"QFrame#sidebar {{ background-color: {theme.BG_SIDEBAR};"
             f" border-right: 1px solid {theme.LINE}; }}")
         sidebar.setObjectName("sidebar")
         layout = vbox(0, (14, 20, 14, 16), sidebar)
@@ -207,7 +201,8 @@ class ShellMixin:
         logo.setFixedSize(32, 32)
         logo.setAlignment(Qt.AlignCenter)
         logo.setStyleSheet(
-            f"background-color: #0d0d10; border: 1px solid {theme.LINE_STRONG};"
+            f"background-color: {theme.BG_RAISED};"
+            f" border: 1px solid {theme.LINE_STRONG};"
             " border-radius: 9px;")
         pixmap = QPixmap(os.path.join(_resource_base(), "assets", "icons", "app.png"))
         if not pixmap.isNull():
@@ -293,11 +288,12 @@ class ShellMixin:
         self.admin_entry_btn.setFixedHeight(theme.HIT_SMALL - 4)
         self.admin_entry_btn.setCursor(Qt.PointingHandCursor)
         self.admin_entry_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #b7bac1;"
+            "QPushButton { background: transparent;"
+            f" color: {theme.TEXT_2};"
             f" border: 1px solid {theme.LINE}; border-radius: 9px;"
             f" font-size: {theme.text_size(9)}px; padding: 0 9px;"
             " text-align: left; }"
-            "QPushButton:hover { background-color: #10ffffff; }")
+            f"QPushButton:hover {{ background-color: {theme.BG_SIDEBAR_HOVER}; }}")
         self.admin_entry_btn.clicked.connect(self._on_admin_entry_clicked)
         admin_wrap = hbox(0, (0, 10, 0, 0))
         admin_wrap.addWidget(self.admin_entry_btn)
@@ -397,12 +393,26 @@ class ShellMixin:
         # 28px 状态条：左侧实时网速，右侧页码
         status_bar = QFrame()
         self.status_bar_widget = status_bar
+        status_bar.setObjectName("appStatusBar")
         status_bar.setFixedHeight(30)
         status_bar.setStyleSheet(
-            f"QFrame {{ background: transparent; border: none;"
-            f" border-top: 1px solid {theme.LINE}; }}")
+            f"QFrame#appStatusBar {{ background: transparent;"
+            f" border: none; border-top: 1px solid {theme.LINE}; }}")
         status = hbox(16, (26, 0, 18, 0), status_bar)
         status.setAlignment(Qt.AlignVCenter)
+
+        # 操作反馈：所有页面的 _set_status 都写到这里，4 秒后恢复默认文案。
+        self.status_bar = QLabel("网络就绪")
+        self.status_bar.setStyleSheet(
+            f"color: {theme.TEXT_3}; background: transparent;"
+            f" font-size: {theme.text_size(9)}px;")
+        self.status_bar.setMaximumWidth(460)
+        self.status_bar.setMinimumWidth(150)
+        self.status_bar.setSizePolicy(QSizePolicy.Ignored,
+                                      QSizePolicy.Preferred)
+        self.status_bar.setToolTip("")
+        status.addWidget(self.status_bar, 1)
+        status.addWidget(mono("·", 8, theme.TEXT_4))
 
         self.bottom_up_label = mono("↑ --", 8, theme.TEXT_3, 0.6)
         self.bottom_down_label = mono("↓ --", 8, theme.TEXT_3, 0.6)
@@ -416,8 +426,6 @@ class ShellMixin:
             status.addWidget(widget)
         status.addStretch()
 
-        self.status_bar = QLabel("网络就绪")
-        self.status_bar.hide()
         self.status_dot = QLabel()
         self.status_dot.hide()
 
@@ -509,7 +517,20 @@ class ShellMixin:
 
     # ---------------------------------------------------------------- 全局样式
     def _setup_styles(self):
-        """应用级深色调色板与通用控件样式。"""
+        """应用级调色板与通用控件样式（随当前主题方案取值）。"""
+        # 每次重建界面都会重新读取令牌，不能在模块导入时固化。
+        TEXT_MAIN = theme.TEXT_MAIN
+        TEXT_SECONDARY = theme.TEXT_SECONDARY
+        TEXT_LIGHT = theme.TEXT_LIGHT
+        BG_MAIN = theme.BG_MAIN
+        BG_CARD = theme.BG_CARD
+        BG_RAISED = theme.BG_RAISED
+        BG_INSET = theme.BG_INSET
+        ACCENT = theme.ACCENT
+        ACCENT_LIGHT = theme.ACCENT_LIGHT
+        SHADOW_DARK = theme.SHADOW_DARK
+        BORDER = theme.BORDER
+        RADIUS_SMALL = theme.RADIUS_SMALL
         global_qss = f"""
         QWidget {{
             color: {TEXT_MAIN};
@@ -527,7 +548,7 @@ class ShellMixin:
             font-size: {theme.text_size(11)}px;
             color: {TEXT_MAIN};
             selection-background-color: {theme.PAPER};
-            selection-color: #050506;
+            selection-color: {theme.TEXT_ON_ACCENT};
         }}
         QLineEdit:focus {{
             border: 1px solid {theme.FOCUS};
@@ -535,6 +556,7 @@ class ShellMixin:
 
         QComboBox {{
             background-color: {BG_CARD};
+            color: {TEXT_MAIN};
             border: 1px solid {theme.LINE};
             border-radius: 8px;
             padding: 6px 10px;
@@ -544,11 +566,19 @@ class ShellMixin:
         QComboBox::drop-down {{ border: none; width: 22px; }}
         QComboBox QAbstractItemView {{
             background-color: {BG_CARD};
+            color: {TEXT_MAIN};
             border: 1px solid {theme.LINE};
             border-radius: 8px;
-            selection-background-color: #17171a;
+            padding: 4px;
+            selection-background-color: {theme.BG_RAISED};
             selection-color: {TEXT_MAIN};
             outline: 0;
+        }}
+        QComboBox QAbstractItemView::item {{
+            min-height: 24px;
+            padding: 0 8px;
+            border-radius: 6px;
+            color: {TEXT_MAIN};
         }}
 
         QCheckBox {{
@@ -580,7 +610,7 @@ class ShellMixin:
             font-size: {theme.text_size(11)}px;
         }}
         QMenu::item:selected {{
-            background-color: #17171a;
+            background-color: {theme.BG_RAISED};
             color: {TEXT_MAIN};
         }}
         QMenu::separator {{
@@ -595,7 +625,7 @@ class ShellMixin:
             border-radius: 8px;
             color: {TEXT_MAIN};
             selection-background-color: {theme.PAPER};
-            selection-color: #050506;
+            selection-color: {theme.TEXT_ON_ACCENT};
         }}
 
         QTableWidget, QTableView, QListWidget, QTreeWidget {{
@@ -604,7 +634,7 @@ class ShellMixin:
             color: {TEXT_MAIN};
             border: none;
             gridline-color: {theme.LINE};
-            selection-background-color: #17171a;
+            selection-background-color: {theme.BG_RAISED};
             selection-color: {TEXT_MAIN};
         }}
         QHeaderView::section {{
@@ -653,7 +683,7 @@ class ShellMixin:
             palette.setColor(QPalette.ColorRole.Button, QColor(BG_RAISED))
             palette.setColor(QPalette.ColorRole.ButtonText, QColor(TEXT_MAIN))
             palette.setColor(QPalette.ColorRole.Highlight, QColor(theme.PAPER))
-            palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#050506"))
+            palette.setColor(QPalette.ColorRole.HighlightedText, QColor(theme.TEXT_ON_ACCENT))
             palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(TEXT_LIGHT))
             app.setPalette(palette)
             app.setStyleSheet(global_qss)

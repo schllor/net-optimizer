@@ -126,3 +126,14 @@ def test_throughput_meter_tracks_total_and_peak():
     result = meter.result(window=1.0, ramp=0.0)
     assert result["success"] is True
     assert result["total_bytes"] == meter.total_bytes
+
+
+def test_stable_throughput_excludes_partial_tail_and_exposes_rates():
+    # 末尾一个半截箱（收尾）不应被算进稳定窗口
+    samples = [(i * 0.25, 100 * 1024, 1) for i in range(1, 33)]
+    samples.append((8.1, 1024, 1))
+    result = nq.stable_throughput(samples)
+    assert result["success"] is True
+    assert result["rates"], result
+    assert len(result["rates"]) == 6          # 3s 窗口，0.5s 粒度
+    assert all(rate > 0 for rate in result["rates"])

@@ -9,16 +9,22 @@
   4. 下载器可同时使用前几名镜像，让不同分块分别连接不同主机，叠加吞吐。
 """
 
+import threading
 import time
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 
 USER_AGENT = "Mozilla/5.0 NetHelper/1.0"
-PROBE_TIMEOUT = 4.0        # 单个候选镜像探测超时（秒）
-PROBE_BYTES = 64 * 1024    # 实测吞吐时最多读取的字节数
+PROBE_TIMEOUT = 3.0        # 单个候选镜像探测超时（秒）
+PROBE_BYTES = 96 * 1024    # 实测吞吐时计时的字节数
+WARMUP_BYTES = 16 * 1024   # 先跳过握手/TTFB 区段，再开始计时
 MAX_PROBE = 6              # 同时并发探测的候选上限
 MAX_SOURCES = 3            # 返回给下载器的最优源数量
-PROBE_RANGE = f"bytes=0-{PROBE_BYTES - 1}"
+PROBE_RANGE = f"bytes=0-{WARMUP_BYTES + PROBE_BYTES - 1}"
+CACHE_TTL = 300.0          # 镜像排名缓存时间（秒）
+
+_CACHE = {}
+_CACHE_LOCK = threading.Lock()
 
 Source = namedtuple("Source", "url supports_range total speed_bps")
 
@@ -98,55 +104,107 @@ def _parse_total(content_range):
         return 0
 
 
-def _probe_one(url, timeout=PROBE_TIMEOUT):
-    """实测单个候选：读一小段，返回 Source；不可用时返回 None。"""
+def _cache_key(url):
+    """稳定 URL 的缓存键：去掉 query（签名链接不缓存，避免用到过期地址）。"""
+    from urllib.parse import urlparse
+    try:
+        p = urlparse(url)
+    except Exception:
+        return None
+    if not p.netloc or p.query:
+        return None
+    return (p.scheme.lower(), p.netloc.lower(), p.path or "/")
+
+
+def _cache_get(key):
+    if key is None:
+        return None
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = _CACHE.get(key)
+        if entry is None or entry[0] <= now:
+            _CACHE.pop(key, None)
+            return None
+        return list(entry[1])
+
+
+def _cache_put(key, ranked):
+    if key is None or not ranked:
+        return
+    with _CACHE_LOCK:
+        if len(_CACHE) > 64:
+            now = time.monotonic()
+            for old in [k for k, v in _CACHE.items() if v[0] <= now]:
+                _CACHE.pop(old, None)
+        _CACHE[key] = (time.monotonic() + CACHE_TTL, list(ranked))
+
+
+def _probe_one(url, timeout=PROBE_TIMEOUT, cancel=None):
+    """实测单个候选：跳过握手/TTFB 后计时读一段，返回 Source；不可用返回 None。"""
     import urllib.error
     import urllib.request
     # 延迟导入，避免与 downloader 形成顶层循环依赖
     from .downloader import open_url, validate_url
+    if cancel is not None and cancel.is_set():
+        return None
     try:
         req = urllib.request.Request(url, headers={
             "User-Agent": USER_AGENT,
             "Range": PROBE_RANGE,
             "Accept-Encoding": "identity",
         })
-        t0 = time.perf_counter()
         with open_url(req, timeout) as resp:
             code = resp.status
             if code not in (200, 206):
                 return None
             total = _parse_total(resp.headers.get("Content-Range"))
             final_url = resp.geturl() or url
+            warm = resp.read(WARMUP_BYTES)
+            if cancel is not None and cancel.is_set():
+                return None
+            started = time.perf_counter()
             data = resp.read(PROBE_BYTES)
-        elapsed = max(time.perf_counter() - t0, 1e-3)
+        elapsed = max(time.perf_counter() - started, 1e-3)
         if validate_url(final_url):
             return None
-        if not data:
+        payload = data or warm
+        if not payload:
             return None
         return Source(
             url=url,
             supports_range=(code == 206),
             total=total,
-            speed_bps=len(data) / elapsed,
+            speed_bps=len(payload) / elapsed,
         )
     except (urllib.error.URLError, OSError, ValueError):
         return None
 
 
-def probe_sources(url, timeout=PROBE_TIMEOUT):
+def probe_sources(url, timeout=PROBE_TIMEOUT, cancel=None, use_cache=True):
     """
     并发探测候选镜像，按"支持 Range 优先、吞吐从高到低"返回可用源列表。
     不可镜像时返回 [Source(url, ...)] 由调用方决定是否使用。
+    cancel 为 threading.Event 时，点击取消后尽快退出并丢弃未完成候选。
     """
+    key = _cache_key(url)
+    if use_cache:
+        cached = _cache_get(key)
+        if cached is not None:
+            return cached
     cands = build_mirror_urls(url)
     if not cands:
         return []
+    if cancel is not None and cancel.is_set():
+        return []
     found = []
     workers = min(MAX_PROBE, len(cands))
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_probe_one, c, timeout) for c in cands]
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futs = [executor.submit(_probe_one, c, timeout, cancel) for c in cands]
         try:
-            for f in as_completed(futs, timeout=timeout + 1.5):
+            for f in as_completed(futs, timeout=timeout + 1.0):
+                if cancel is not None and cancel.is_set():
+                    break
                 try:
                     r = f.result()
                 except Exception:
@@ -155,12 +213,18 @@ def probe_sources(url, timeout=PROBE_TIMEOUT):
                     found.append(r)
         except FuturesTimeout:
             pass
+    finally:
+        cancelled = cancel is not None and cancel.is_set()
+        executor.shutdown(wait=not cancelled, cancel_futures=cancelled)
+    if cancel is not None and cancel.is_set():
+        return []
     seen, uniq = set(), []
     for r in found:
         if r.url not in seen:
             seen.add(r.url)
             uniq.append(r)
     uniq.sort(key=lambda r: (not r.supports_range, -r.speed_bps))
+    _cache_put(key, uniq)
     return uniq
 
 

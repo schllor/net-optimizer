@@ -6,8 +6,8 @@ from datetime import date, datetime, timedelta
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
-    QSizePolicy, QVBoxLayout, QWidget,
+    QApplication, QDialog, QFrame, QLabel, QMessageBox, QPlainTextEdit,
+    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 import core.theme as theme
@@ -35,6 +35,7 @@ _CATEGORY_META = {
 
 _FILTER_KEYS = ("all", "diagnostic", "repair", "speed", "dns", "wifi")
 _ROW_LIMIT = 9
+_HEAT_ROWS, _HEAT_CELL, _HEAT_GAP = 7, 13, 3
 
 
 class HistoryPageMixin:
@@ -64,10 +65,7 @@ class HistoryPageMixin:
             self._history_head_desc(),
             [self.history_filter, self.history_toggle_btn,
              self.history_export_btn])
-        for label in head.findChildren(QLabel):
-            if label.text().startswith("最近 30 天共"):
-                self.history_desc_label = label
-                break
+        self.history_head = head
         layout.addWidget(head)
 
         body = ResponsiveColumns(left_stretch=16, right_stretch=10)
@@ -93,7 +91,9 @@ class HistoryPageMixin:
         heat_wrap = hbox(6, (0, 0, 0, 0))
         days = vbox(0, (0, 0, 6, 0))
         days_widget = QWidget()
-        days_widget.setFixedHeight(109)
+        # 与 Heatmap 的 7 行 × 13px 方格 + 3px 间距对齐
+        days_widget.setFixedHeight(
+            _HEAT_ROWS * _HEAT_CELL + (_HEAT_ROWS - 1) * _HEAT_GAP)
         days_widget.setLayout(days)
         days.addWidget(lbl("一", 7, theme.TEXT_4, 400, True))
         days.addStretch()
@@ -126,7 +126,8 @@ class HistoryPageMixin:
         legend.addStretch()
         scale = hbox(4, (0, 0, 0, 0))
         scale.addWidget(lbl("少", 7, theme.TEXT_4, 400, True))
-        for color in ("#14ffffff", "#47ffffff", theme.MINT):
+        paper = theme.TONES[theme.PAPER_TONE]
+        for color in (paper.track, paper.mid, paper.ok):
             square = QLabel()
             square.setFixedSize(8, 8)
             square.setStyleSheet(
@@ -139,7 +140,7 @@ class HistoryPageMixin:
         heat_card.body.addLayout(legend)
         right.addWidget(heat_card)
 
-        effect = Card(16, 0)
+        effect = Card(16, 0, tone=theme.INK)
         effect.head("累计效果", "ALL TIME")
         effect.body.addSpacing(14)
         self.history_effect_holder = QWidget()
@@ -148,21 +149,20 @@ class HistoryPageMixin:
         effect.body.addWidget(self.history_effect_holder)
         right.addWidget(effect)
 
-        storage = Card(16, 0)
+        storage = Card(16, 0, tone=theme.INK)
         storage.body.addWidget(self._history_storage_head())
         storage.body.addSpacing(14)
         storage.body.addWidget(self._history_setting_row(
             "导出格式", mono("导出时可选择 MD / TXT / JSON", 9,
                         theme.TEXT_MAIN), top_border=False))
-        storage.body.addSpacing(10)
+        storage.body.addStretch(1)
         self.history_clear_btn = ghost_button("清空本地记录")
         self.history_clear_btn.clicked.connect(self._clear_history)
         storage.body.addWidget(self.history_clear_btn)
         storage.body.addSpacing(8)
         self.history_open_btn = ghost_button("打开数据目录")
-        self.history_open_btn.clicked.connect(self._open_log_dir)
+        self.history_open_btn.clicked.connect(self._open_data_dir)
         storage.body.addWidget(self.history_open_btn)
-        storage.body.addStretch(1)
         right.addWidget(storage, 1)
 
         self._load_history()
@@ -296,9 +296,9 @@ class HistoryPageMixin:
         return f"最近 30 天共 {count} 次操作，全部保存在本机。"
 
     def _refresh_history_desc(self):
-        label = getattr(self, "history_desc_label", None)
-        if label is not None:
-            label.setText(self._history_head_desc())
+        head = getattr(self, "history_head", None)
+        if head is not None:
+            head.set_desc(self._history_head_desc())
 
     @staticmethod
     def _clear_widgets(layout):
@@ -423,14 +423,15 @@ class HistoryPageMixin:
         inner.addWidget(time_label)
 
         box = QFrame()
+        box.setObjectName("histIcon")
         box.setFixedSize(25, 25)
         mint = category == "dns"
-        box.setStyleSheet(
-            "QFrame { background-color: "
-            + ("#0d8bffd1" if mint else "#0c0c0f")
+        box.setStyleSheet(theme.translate_qss(
+            "QFrame#histIcon { background-color: "
+            + (theme.MINT_DIM if mint else theme.BG_CARD)
             + "; border: 1px solid "
-            + ("#3d8bffd1" if mint else theme.LINE)
-            + "; border-radius: 7px; }")
+            + (theme.MINT_LINE if mint else theme.LINE)
+            + "; border-radius: 7px; }", theme.PAPER_TONE))
         box_layout = vbox(0, (0, 0, 0, 0), box)
         box_layout.setAlignment(Qt.AlignCenter)
         box_layout.addWidget(
@@ -461,9 +462,20 @@ class HistoryPageMixin:
         item_layout.addLayout(inner)
         item.setCursor(Qt.PointingHandCursor)
         item.setToolTip("点击查看详情")
+        item.setFocusPolicy(Qt.StrongFocus)
+        item.setAccessibleName(f"{title} {desc} {value}")
         item.mouseReleaseEvent = lambda event, r=record, c=category: (
             self._show_history_detail(r, c)
             if event.button() == Qt.LeftButton else None)
+
+        def on_key(event, r=record, c=category):
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+                self._show_history_detail(r, c)
+                event.accept()
+            else:
+                event.ignore()
+
+        item.keyPressEvent = on_key
         self.history_layout.addWidget(item)
 
     def _add_empty_history_item(self):
@@ -473,10 +485,12 @@ class HistoryPageMixin:
         inner = hbox(11, (0, 9, 0, 9))
         inner.addWidget(mono("--:--", 8, theme.TEXT_4))
         box = QFrame()
+        box.setObjectName("histIcon")
         box.setFixedSize(25, 25)
-        box.setStyleSheet(
-            f"QFrame {{ background-color: #0c0c0f; border: 1px solid {theme.LINE};"
-            " border-radius: 7px; }")
+        box.setStyleSheet(theme.translate_qss(
+            "QFrame#histIcon { background-color: " + theme.BG_CARD +
+            f"; border: 1px solid {theme.LINE};"
+            " border-radius: 7px; }", theme.PAPER_TONE))
         box_layout = vbox(0, (0, 0, 0, 0), box)
         box_layout.setAlignment(Qt.AlignCenter)
         box_layout.addWidget(ic("clock", 12, theme.TEXT_2), 0, Qt.AlignCenter)
@@ -500,32 +514,43 @@ class HistoryPageMixin:
         self.history_layout.addWidget(item)
 
     def _history_entry_meta(self, category, result):
-        """返回 (摘要, 右侧结果, 右侧标签)。"""
-        result = result if result is not None else {}
+        """返回 (摘要, 右侧结果, 右侧标签)。结构异常时回退到原始 JSON。"""
+        def as_dict(value):
+            return value if isinstance(value, dict) else {}
+
+        def as_list(value):
+            return [item for item in value if isinstance(item, dict)]                 if isinstance(value, list) else []
+
         try:
             if category == "diagnostic":
-                items = result if isinstance(result, list) else []
+                items = as_list(result)
                 total = len(items)
+                if not total:
+                    return ("尚未完成检测", "--", "EMPTY")
                 ok = sum(1 for item in items if item.get("status") == "ok")
                 bad = total - ok
-                score = round(ok / total * 100) if total else 0
+                score = round(ok / total * 100)
                 return (f"{total} 项检查 · {bad} 项建议优化",
                         f"{score} 分", "GOOD" if score >= 80 else "CHECK")
             if category == "repair":
-                items = result if isinstance(result, list) else []
+                items = as_list(result)
                 total = len(items)
+                if not total:
+                    return ("尚未执行修复", "--", "EMPTY")
                 ok = sum(1 for item in items if item.get("success"))
                 return (f"{total} 项修复 · 成功 {ok} 项",
-                        f"{ok}/{total}" if total else "--",
-                        "DONE" if total and ok == total else "PART")
+                        f"{ok}/{total}",
+                        "DONE" if ok == total else "PART")
             if category == "speed":
-                dl = result.get("download", {}) if isinstance(result, dict) else {}
-                up = result.get("upload", {}) if isinstance(result, dict) else {}
-                down = dl.get("speed_mbps", "--")
-                return (f"下载 {down} Mbps · 上传 {up.get('speed_mbps', '--')} Mbps",
+                data = as_dict(result)
+                download = as_dict(data.get("download"))
+                upload = as_dict(data.get("upload"))
+                down = download.get("speed_mbps", "--")
+                return (f"下载 {down} Mbps · "
+                        f"上传 {upload.get('speed_mbps', '--')} Mbps",
                         str(down), "MBPS")
             if category == "dns":
-                items = result if isinstance(result, list) else []
+                items = as_list(result)
                 best = next((item for item in items if item.get("success")), None)
                 if best:
                     latency = best.get("p95") or best.get("latency") or "--"
@@ -533,13 +558,16 @@ class HistoryPageMixin:
                             f"{latency} ms", "DNS")
                 return ("DNS 测试无可用结果", "--", "DNS")
             if category == "wifi":
-                if isinstance(result, dict) and result.get("connected"):
-                    signal = result.get("signal_strength", 0)
-                    return (f"{result.get('ssid', '未知')} · 信号 {signal}%",
+                data = as_dict(result)
+                if data.get("success") is False:
+                    return ("Wi-Fi 检测失败", "--", "WIFI")
+                if data.get("connected"):
+                    signal = data.get("signal_strength", 0)
+                    return (f"{data.get('ssid', '未知')} · 信号 {signal}%",
                             f"{signal}%", "SIGNAL")
                 return ("Wi-Fi 未连接", "--", "WIFI")
         except Exception:
-            pass
+            self.logger.exception("解析历史记录摘要失败: %s", category)
         return ("记录详情不可用", "--", "REC")
 
     # ---------------------------------------------------------------- 交互
@@ -560,7 +588,8 @@ class HistoryPageMixin:
 
         rows = self._history_records()
         if not rows:
-            self._set_status("暂无历史记录可导出")
+            self._set_status("暂无历史记录可导出", "warn")
+            self._notify("暂无历史记录可导出", "warn")
             return
         sections = []
         for category, label in _CATEGORY_LABELS.items():
@@ -577,20 +606,26 @@ class HistoryPageMixin:
             title="历史记录报告",
             summary=f"共 {len(rows)} 条记录",
             sections=sections,
-            meta={"导出格式": "Markdown"},
+            meta={"导出格式": "按保存对话框选择"},
         )
         self._export_report_dialog(doc)
 
     def _show_history_detail(self, record, category):
-        """弹出单条历史记录详情，并支持导出为报告。"""
-        from core.report import from_history
+        """弹出单条历史记录详情：默认显示可读摘要，可切换原始 JSON。"""
+        from core.report import from_history, render_text
 
         label = _CATEGORY_LABELS.get(category, category)
         result = record.get("result")
         if isinstance(result, (dict, list)):
-            body = json.dumps(result, ensure_ascii=False, indent=2)
+            raw = json.dumps(result, ensure_ascii=False, indent=2)
         else:
-            body = str(result)
+            raw = str(result)
+        try:
+            doc = from_history(category, record)
+            readable = render_text(doc)
+        except Exception:
+            self.logger.exception("生成历史详情失败: %s", category)
+            readable = raw
 
         dialog = QDialog(self)
         dialog.setWindowTitle(f"{label} · 详情")
@@ -601,12 +636,40 @@ class HistoryPageMixin:
 
         view = QPlainTextEdit()
         view.setReadOnly(True)
-        view.setPlainText(
-            f"记录类型：{label}\n时间：{record.get('timestamp', '未知时间')}\n\n{body}")
+        view.setPlainText(readable)
         dlg_layout.addWidget(view, 1)
 
-        row = hbox(10, (0, 0, 0, 0))
+        state = {"raw": False}
+
+        def toggle_raw():
+            state["raw"] = not state["raw"]
+            view.setPlainText(raw if state["raw"] else readable)
+            toggle_btn.setText("查看可读报告" if state["raw"] else "查看原始数据")
+
+        row = hbox(8, (0, 0, 0, 0))
+        row.addWidget(lbl(f"时间：{record.get('timestamp', '未知')}", 9,
+                          theme.TEXT_3))
         row.addStretch()
+
+        copy_btn = QPushButton("复制全文")
+        copy_btn.setFixedHeight(34)
+        copy_btn.setCursor(Qt.PointingHandCursor)
+        copy_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.BG_RAISED};"
+            f" color: {theme.TEXT_MAIN}; border: 1px solid {theme.BORDER};"
+            " border-radius: 6px; font-size: 11px; padding: 0 14px; }"
+            f"QPushButton:hover {{ background-color: {theme.ACCENT_LIGHT}; }}")
+        copy_btn.clicked.connect(
+            lambda: self._copy_history_text(view.toPlainText(), dialog))
+        row.addWidget(copy_btn)
+
+        toggle_btn = QPushButton("查看原始数据")
+        toggle_btn.setFixedHeight(34)
+        toggle_btn.setCursor(Qt.PointingHandCursor)
+        toggle_btn.setStyleSheet(copy_btn.styleSheet())
+        toggle_btn.clicked.connect(toggle_raw)
+        row.addWidget(toggle_btn)
+
         export_btn = QPushButton("导出报告")
         export_btn.setFixedHeight(34)
         export_btn.setCursor(Qt.PointingHandCursor)
@@ -616,7 +679,7 @@ class HistoryPageMixin:
             " font-size: 11px; font-weight: bold; padding: 0 18px; }"
             f"QPushButton:hover {{ background-color: {theme.ACCENT_DARK}; }}")
         export_btn.clicked.connect(
-            lambda: self._export_report_dialog(from_history(category, record)))
+            lambda: self._export_report_dialog(doc))
         row.addWidget(export_btn)
 
         close_btn = QPushButton("关闭")
@@ -633,60 +696,76 @@ class HistoryPageMixin:
 
         dialog.exec()
 
+    def _copy_history_text(self, text, parent=None):
+        try:
+            QApplication.clipboard().setText(text)
+            self._notify("记录详情已复制", "ok")
+        except Exception:
+            self._set_status("复制记录详情失败", "error", 5000)
+
     def _format_history_summary(self, category, result):
-        """格式化历史记录摘要"""
+        """格式化历史记录摘要（结构异常时回退为原始 JSON 文本）。"""
+        def as_dict(value):
+            return value if isinstance(value, dict) else {}
+
+        def as_list(value):
+            return [item for item in value if isinstance(item, dict)]                 if isinstance(value, list) else []
+
         try:
             if category == "diagnostic":
-                ok = sum(1 for r in result if r.get("status") == "ok")
-                warn = sum(1 for r in result if r.get("status") == "warning")
-                err = sum(1 for r in result if r.get("status") == "error")
+                items = as_list(result)
+                ok = sum(1 for r in items if r.get("status") == "ok")
+                warn = sum(1 for r in items if r.get("status") == "warning")
+                err = sum(1 for r in items if r.get("status") == "error")
                 return f"正常{ok}项 | 警告{warn}项 | 异常{err}项"
-
-            elif category == "repair":
-                ok = sum(1 for r in result if r.get("success"))
-                fail = sum(1 for r in result if not r.get("success"))
+            if category == "repair":
+                items = as_list(result)
+                ok = sum(1 for r in items if r.get("success"))
+                fail = len(items) - ok
                 return f"成功{ok}项 | 失败{fail}项"
-
-            elif category == "speed":
-                ping = result.get("ping", {})
-                dl = result.get("download", {})
-                ul = result.get("upload", {})
-                latency = ping.get("avg_latency", "--")
-                speed = dl.get("speed_mbps", "--")
-                up = ul.get("speed_mbps", "--")
-                return f"延迟: {latency}ms | 下载: {speed}Mbps | 上传: {up}Mbps"
-
-            elif category == "dns":
-                best = None
-                for r in result:
-                    if r.get("success"):
-                        best = r
-                        break
+            if category == "speed":
+                data = as_dict(result)
+                ping = as_dict(data.get("ping"))
+                download = as_dict(data.get("download"))
+                upload = as_dict(data.get("upload"))
+                return (f"延迟: {ping.get('avg_latency', '--')}ms | "
+                        f"下载: {download.get('speed_mbps', '--')}Mbps | "
+                        f"上传: {upload.get('speed_mbps', '--')}Mbps")
+            if category == "dns":
+                best = next(
+                    (item for item in as_list(result) if item.get("success")),
+                    None)
                 if best:
                     return (f"最优DNS: {best.get('name', '')} "
-                            f"({best.get('ip', '')}) 延迟{best.get('latency', '--')}ms")
+                            f"({best.get('ip', '')}) "
+                            f"延迟{best.get('latency', '--')}ms")
                 return "DNS测试无可用结果"
-
-            elif category == "wifi":
-                if result.get("connected"):
-                    ssid = result.get("ssid", "未知")
-                    signal = result.get("signal_strength", 0)
-                    return f"Wi-Fi: {ssid} | 信号: {signal}%"
+            if category == "wifi":
+                data = as_dict(result)
+                if data.get("success") is False:
+                    return "Wi-Fi 检测失败"
+                if data.get("connected"):
+                    return (f"Wi-Fi: {data.get('ssid', '未知')} | "
+                            f"信号: {data.get('signal_strength', 0)}%")
                 return "Wi-Fi未连接"
-
         except Exception:
-            pass
+            self.logger.exception("格式化历史摘要失败: %s", category)
+        try:
+            import json
+            return json.dumps(result, ensure_ascii=False)[:200]
+        except Exception:
+            return "记录详情不可用"
 
-        return "记录详情不可用"
-
-    def _open_log_dir(self):
-        """打开数据文件夹（包含日志和历史记录），便于反馈Bug时提供"""
+    def _open_data_dir(self):
+        """打开数据文件夹（包含日志和历史记录），便于反馈 Bug 时提供。"""
         self.logger.info("用户打开数据文件夹")
         from core.paths import get_data_dir
         data_dir = get_data_dir()
         try:
             if not os.path.exists(data_dir):
                 os.makedirs(data_dir)
+            if os.name != "nt":
+                raise OSError("当前平台不支持资源管理器打开")
             os.startfile(data_dir)
         except Exception:
             QMessageBox.information(
@@ -697,11 +776,21 @@ class HistoryPageMixin:
         reply = QMessageBox.question(
             self, "确认清除",
             "确定要清除所有历史记录吗？\n此操作不可撤销。",
-            QMessageBox.Yes | QMessageBox.No
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if reply != QMessageBox.Yes:
             return
 
-        self.cache.clear_history()
+        if not self.cache.clear_history():
+            self._set_status(
+                f"清除历史失败：{self.cache.last_error}", "error", 6000)
+            self._notify("清除历史失败，请检查数据目录权限", "error")
+            return
+        # 同步清空内存中的最近结果，避免首页仍显示已删除的诊断结论
+        try:
+            self.state.clear_latest()
+        except Exception:
+            pass
         self._load_history()
-        self._set_status("历史记录已清除")
+        self._set_status("历史记录已清除", "ok")
+        self._notify("历史记录已清除", "ok")

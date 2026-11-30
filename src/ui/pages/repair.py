@@ -1,9 +1,12 @@
 """网络修复页：五步步骤列表与实时终端日志，对应设计稿 screen-03。"""
 
+import html
+import time
+
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QTextCursor
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
+    QFrame, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
     QSizePolicy, QWidget,
 )
 
@@ -13,7 +16,7 @@ from ui.kit import (
     primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
-from ui.workers import RepairWorker
+from ui.workers import RepairWorker, worker_running
 
 # 真实修复项 -> 设计稿步骤文案
 _REPAIR_STEPS = (
@@ -66,19 +69,25 @@ class _RepairStep(QFrame):
 
     def set_state(self, state):
         self._state = state
-        text, title_color = _STEP_STATE_STYLE.get(
-            state, _STEP_STATE_STYLE["wait"])[:2]
-        status_color = _STEP_STATE_STYLE.get(
-            state, _STEP_STATE_STYLE["wait"])[2]
+        entry = _STEP_STATE_STYLE.get(state, _STEP_STATE_STYLE["wait"])
+        text, title_color, status_color = entry
+        tone = theme.tone_of(self)
         self._layout.setContentsMargins(
             *((10, 11, 10, 11) if state == "now" else (0, 11, 0, 11)))
         self.n.setStyleSheet(
-            f"color: {theme.MINT if state == 'now' else theme.TEXT_4};"
+            "color: "
+            f"{theme.resolve(theme.MINT if state == 'now' else theme.TEXT_4, tone)};"
             " background: transparent;")
-        self.t.setStyleSheet(f"color: {title_color}; background: transparent;")
-        self.d.setStyleSheet(f"color: {theme.TEXT_3}; background: transparent;")
+        self.t.setStyleSheet(
+            f"color: {theme.resolve(title_color, tone)};"
+            " background: transparent;")
+        self.d.setStyleSheet(
+            f"color: {theme.resolve(theme.TEXT_3, tone)};"
+            " background: transparent;")
         self.s.setText(text)
-        self.s.setStyleSheet(f"color: {status_color}; background: transparent;")
+        self.s.setStyleSheet(
+            f"color: {theme.resolve(status_color, tone)};"
+            " background: transparent;")
         self.updateGeometry()
         self.update()
 
@@ -87,8 +96,9 @@ class _RepairStep(QFrame):
         painter.setRenderHint(QPainter.Antialiasing)
         w, h = float(self.width()), float(self.height())
         if self._state == "now":
-            painter.setPen(QPen(QColor(theme.LINE_STRONG), 1))
-            painter.setBrush(QColor(theme.SURFACE_2))
+            tone = theme.on(self)
+            painter.setPen(QPen(QColor(tone.line_strong), 1))
+            painter.setBrush(QColor(tone.raised))
             painter.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 9, 9)
         elif not self._first:
             painter.setPen(QPen(QColor(theme.LINE), 1))
@@ -98,9 +108,10 @@ class _RepairStep(QFrame):
 
 def _term_dot(color):
     dot = QFrame()
+    dot.setObjectName("termDot")
     dot.setFixedSize(6, 6)
     dot.setStyleSheet(
-        f"QFrame {{ background-color: {color}; border: none;"
+        f"QFrame#termDot {{ background-color: {color}; border: none;"
         " border-radius: 3px; }")
     return dot
 
@@ -160,18 +171,7 @@ class RepairPageMixin:
         steps_card.add(steps_wrap, 1)
 
         # 进度（默认隐藏，启动修复后显示）
-        self.repair_progress = QProgressBar()
-        self.repair_progress.setFixedHeight(4)
-        self.repair_progress.setTextVisible(False)
-        self.repair_progress.setRange(0, 100)
-        self.repair_progress.setStyleSheet(
-            "QProgressBar { background-color: #14ffffff; border: none;"
-            " border-radius: 2px; }"
-            "QProgressBar::chunk { background-color: #f3f4f6;"
-            " border-radius: 2px; }")
-        self.repair_progress.hide()
-        steps_card.add(self.repair_progress)
-
+        # 任务进度统一由内容区顶部彗星条呈现
         self.repair_progress_label = mono("", 8, theme.TEXT_4)
         self.repair_progress_label.setContentsMargins(0, 6, 0, 0)
         self.repair_progress_label.hide()
@@ -192,8 +192,6 @@ class RepairPageMixin:
         self.repair_verify_btn.hide()
         summary_layout.addWidget(self.repair_verify_btn, 0, Qt.AlignTop)
         self.repair_summary_card.setLayout(summary_layout)
-        self.repair_summary_card.hide()
-        steps_card.add(self.repair_summary_card)
 
         steps_card.body.addStretch()
         steps_card.add(Hint("修复期间网络会短暂中断；需要重启的项会在完成后提示。",
@@ -216,15 +214,17 @@ class RepairPageMixin:
 
         term = QFrame()
         term.setObjectName("termBox")
+        # 深色控制台：墨面凹槽，占日志卡上部
         term.setStyleSheet(
-            "QFrame#termBox { background-color: #060607;"
-            f" border: 1px solid {theme.LINE}; border-radius: 12px; }}")
+            "QFrame#termBox { background-color: " + theme.VOID + ";"
+            f" border: 1px solid {theme.LINE_STRONG};"
+            " border-radius: 12px; }")
         term_layout = vbox(0, (15, 14, 15, 14), term)
 
         term_head = hbox(4, (0, 0, 0, 9))
-        term_head.addWidget(_term_dot("#3a3a42"))
-        term_head.addWidget(_term_dot("#2a2a30"))
-        term_head.addWidget(_term_dot("#2a2a30"))
+        term_head.addWidget(_term_dot(theme.SHADOW_DARK))
+        term_head.addWidget(_term_dot(theme.BG_RAISED))
+        term_head.addWidget(_term_dot(theme.BG_RAISED))
         title = mono("REPAIR LOG · ADMIN", 8, theme.TEXT_4, 1.0)
         title.setContentsMargins(8, 0, 0, 0)
         term_head.addWidget(title)
@@ -239,11 +239,11 @@ class RepairPageMixin:
         self.repair_log_view.document().setDocumentMargin(0)
         self.repair_log_view.setStyleSheet(
             "QPlainTextEdit { background: transparent; border: none;"
-            " color: #b9bdc4; padding: 9px 0 0 0;"
-            " selection-background-color: #24ffffff;"
-            " selection-color: #f3f4f6; }"
+            f" color: {theme.TEXT_2}; padding: 9px 0 0 0;"
+            f" selection-background-color: {theme.LINE_STRONG};"
+            f" selection-color: {theme.TEXT_MAIN}; }}"
             "QScrollBar:vertical { width: 6px; background: transparent; }"
-            "QScrollBar::handle:vertical { background: #24ffffff;"
+            f"QScrollBar::handle:vertical {{ background: {theme.MID_LIGHT};"
             " border-radius: 3px; min-height: 20px; }"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical"
             " { height: 0px; }")
@@ -251,6 +251,8 @@ class RepairPageMixin:
         self.repair_log_view.setPlainText(
             "尚未执行修复。\n点击「开始修复」后，这里会实时显示每一步的真实结果。")
         card.add(term, 1)
+        card.body.addWidget(hline())
+        card.add(self.repair_summary_card, 2)
 
         foot = hbox(0, (4, 12, 4, 2))
         foot.addWidget(lbl("预计剩余", 9, theme.TEXT_3))
@@ -285,15 +287,18 @@ class RepairPageMixin:
         self._set_status("修复日志会实时记录每一步操作")
 
     def _cancel_repair(self):
-        worker = getattr(self, "worker", None)
-        if worker is not None and worker.isRunning():
+        worker = getattr(self, "_repair_worker", None)
+        if worker_running(worker):
             worker.cancel()
             self.repair_cancel_btn.setEnabled(False)
             self.repair_progress_label.setText("正在取消…")
-            self._set_status("正在取消修复…")
+            self._set_status("正在取消修复…", "warn")
 
     def _start_repair(self):
         """开始修复：先如实列出权限/重启范围，再执行。"""
+        if worker_running(getattr(self, "_repair_worker", None)):
+            self._set_status("修复正在进行中，请稍候", "warn")
+            return
         self.logger.info("开始一键修复 (管理员: %s)", self._is_admin_now())
         preview = []
         try:
@@ -334,13 +339,12 @@ class RepairPageMixin:
         self.repair_btn.setText("修复中...")
         self.repair_cancel_btn.setEnabled(True)
         self.repair_cancel_btn.show()
-        self.repair_progress.show()
         self.repair_progress_label.show()
-        self.repair_progress.setValue(0)
         self.repair_progress_label.setText("准备修复…")
         self.repair_eta_label.setText("--:--")
-        self._repair_total = len(scope) if scope else 5
+        self._repair_total = len(scope) if scope else len(self.repair.SPECS)
         self._repair_done_count = 0
+        self._repair_started_at = time.monotonic()
         self.repair_step_note.setText(f"0 / {self._repair_total}")
         self.repair_verify_btn.hide()
         self.repair_head.set_title("正在修复网络组件…")
@@ -356,20 +360,23 @@ class RepairPageMixin:
             f"<span style='color:{theme.TEXT_3}'>[开始]</span> 修复任务已启动")
 
         self.repair_summary_card.show()
+        summary_tone = theme.tone_of(self.repair_summary_card)
         self.repair_summary_icon.setText("·")
         self.repair_summary_icon.setStyleSheet(
-            f"color: {theme.TEXT_3}; background: transparent;")
+            f"color: {theme.resolve(theme.TEXT_3, summary_tone)};"
+            " background: transparent;")
         self.repair_summary_text.setText("正在修复网络问题，请稍候...")
         self.repair_summary_text.setStyleSheet(
-            f"color: {theme.TEXT_3}; background: transparent;")
+            f"color: {theme.resolve(theme.TEXT_3, summary_tone)};"
+            " background: transparent;")
 
         self._set_status("正在进行网络修复...")
 
-        self.worker = RepairWorker(only=scope)
-        self.worker.progress.connect(self._on_repair_progress)
-        self.worker.item_done.connect(self._on_repair_item_done)
-        self.worker.done.connect(self._on_repair_finished)
-        self._start_worker(self.worker)
+        self._repair_worker = RepairWorker(only=scope)
+        self._repair_worker.progress.connect(self._on_repair_progress)
+        self._repair_worker.item_done.connect(self._on_repair_item_done)
+        self._repair_worker.done.connect(self._on_repair_finished)
+        self._start_worker(self._repair_worker)
 
     def _on_repair_item_done(self, result):
         """修复某项完成：更新步骤状态、实时追加日志并滚动到底部"""
@@ -383,7 +390,7 @@ class RepairPageMixin:
             self._repair_done_count = getattr(self, "_repair_done_count", 0) + 1
             self.repair_step_note.setText(
                 f"{self._repair_done_count} / "
-                f"{getattr(self, '_repair_total', 5)}")
+                f"{getattr(self, '_repair_total', len(self.repair.SPECS))}")
             index = self._repair_step_rows.index(row)
             if index + 1 < len(self._repair_step_rows):
                 nxt = self._repair_step_rows[index + 1]
@@ -395,35 +402,66 @@ class RepairPageMixin:
             flag = f"<span style='color:{theme.MINT}'>[OK]</span> "
         else:
             flag = f"<span style='color:{theme.ERROR}'>[!!]</span> "
-        self._append_term(prompt + name)
-        self._append_term(flag + message)
+        self._append_term(prompt + html.escape(str(name)))
+        self._append_term(flag + html.escape(str(message)))
 
     def _on_repair_progress(self, percent, item_name):
-        """修复进度更新"""
-        self.repair_progress.setValue(percent)
-        self.repair_progress_label.setText(
-            f"正在修复: {item_name} ({percent}%)")
-        remaining = max(0, int(round(20 * (100 - percent) / 100)))
-        self.repair_eta_label.setText(f"00:{remaining:02d}")
+        """修复进度更新：ETA 由实际耗时推算，不再使用固定 20 秒。"""
+        self.repair_progress_label.setText(f"正在修复：{item_name} ({percent}%)")
+        started = getattr(self, "_repair_started_at", None)
+        if started is not None and percent > 0:
+            elapsed = max(0.0, time.monotonic() - started)
+            remaining = max(0, int(round(elapsed * (100 - percent) / percent)))
+            self.repair_eta_label.setText(
+                f"{remaining // 60:02d}:{remaining % 60:02d}")
+        else:
+            self.repair_eta_label.setText("--:--")
 
     def _on_repair_finished(self, results):
-        """修复完成（结果为空表示任务失败或被取消）"""
+        """修复完成（区分成功 / 取消 / 失败，避免残留进行中状态）"""
         self.repair_btn.setEnabled(True)
         self.repair_btn.setText("重新修复")
         self.repair_cancel_btn.hide()
         self.repair_progress_label.hide()
         self.repair_eta_label.setText("00:00")
 
-        if not results:
-            self.repair_progress.setValue(0)
-            self._set_status("修复未完成，请重试")
+        worker = getattr(self, "_repair_worker", None)
+        cancelled = bool(getattr(worker, "was_cancelled", False))
+        error = str(getattr(worker, "error_message", "") or "")
+        self._repair_worker = None
+
+        if cancelled or not results:
+            self.repair_summary_card.show()
+            summary_tone = theme.tone_of(self.repair_summary_card)
+            failed_color = theme.resolve(
+                theme.WARNING if cancelled else theme.ERROR, summary_tone)
+            self.repair_summary_icon.setText("·")
+            self.repair_summary_icon.setStyleSheet(
+                f"color: {failed_color}; background: transparent;")
+            if cancelled:
+                summary = "修复已取消；已执行的项目不会被回滚，可重新诊断确认状态。"
+            else:
+                summary = f"修复没有完成：{error or '未知错误'}"
+            self.repair_summary_text.setText(summary)
+            self.repair_summary_text.setStyleSheet(
+                f"color: {failed_color}; background: transparent;")
+            self.repair_head.set_title("修复已取消" if cancelled else "修复失败")
+            self.repair_head.set_desc(summary)
+            self.repair_verify_btn.show()
             self._append_term(
-                f"<span style='color:{theme.ERROR}'>[!!]</span> 修复已取消")
+                f"<span style='color:{theme.ERROR}'>[!!]</span> "
+                + html.escape(summary))
+            self._repair_scope = None
+            self._repair_auto_verify = False
+            self._set_status(
+                "修复已取消" if cancelled else f"修复失败：{error or '未知错误'}",
+                "warn" if cancelled else "error", 6000)
+            if not cancelled:
+                self._notify(f"修复失败：{error or '未知错误'}", "error")
             return
 
-        self.repair_progress.setValue(100)
         self.repair_step_note.setText(
-            f"{len(results)} / {getattr(self, '_repair_total', 5)}")
+            f"{len(results)} / {getattr(self, '_repair_total', len(self.repair.SPECS))}")
         summary, status = self.repair.get_summary(results)
         status_colors = {
             "ok": theme.MINT,
@@ -432,15 +470,17 @@ class RepairPageMixin:
         }
 
         self.repair_summary_card.show()
+        summary_tone = theme.tone_of(self.repair_summary_card)
         self.repair_summary_icon.setText(
             {"ok": "✓", "warning": "!", "error": "×"}.get(status, "·"))
         self.repair_summary_icon.setStyleSheet(
             "font-size: 10px;"
-            f" color: {status_colors.get(status, theme.TEXT_3)};"
+            " color: "
+            f"{theme.resolve(status_colors.get(status, theme.TEXT_3), summary_tone)};"
             " background: transparent;")
         self.repair_summary_text.setText(summary)
         self.repair_summary_text.setStyleSheet(
-            f"color: {status_colors.get(status, theme.TEXT_3)};"
+            f"color: {theme.resolve(status_colors.get(status, theme.TEXT_3), summary_tone)};"
             " background: transparent;")
         self.repair_verify_btn.show()
 
@@ -448,7 +488,8 @@ class RepairPageMixin:
         for result in results:
             self._add_repair_result_item(result)
 
-        self._set_status("修复完成")
+        self._set_status(
+            "修复完成", "ok" if status == "ok" else "warn")
         self.repair_head.set_title("修复完成")
         needs_reboot = [item.get("name") for item in results
                         if item.get("needs_reboot") and item.get("success")]
@@ -460,16 +501,16 @@ class RepairPageMixin:
 
         # 实时日志补一行完成标记
         self._append_term(
-            f"<span style='color:{theme.MINT}'>[完成]</span> {summary}")
+            f"<span style='color:{theme.MINT}'>[完成]</span> "
+            + html.escape(str(summary)))
         try:
             self._notify("修复完成", "ok" if status == "ok" else "warn")
         except Exception:
             pass
 
-        try:
-            self.state.publish("repair", results)
-        except Exception:
-            self.cache.save_result("repair", results)
+        # AppState.publish 内部处理写盘失败并发出 save_failed 信号，
+        # 这里不再二次兜底，避免重复写盘与静默吞错。
+        self.state.publish("repair", results)
 
         # 总结弹窗：只提示结果与下一步，不夸大
         icon = QMessageBox.Information if status == "ok" else (
@@ -506,9 +547,10 @@ class RepairPageMixin:
     def _add_repair_result_item(self, result):
         """添加修复结果项（详细结果容器，界面由步骤列表与终端呈现）"""
         item_frame = QFrame()
+        item_frame.setObjectName("repairResultItem")
         item_frame.setStyleSheet(
-            f"QFrame {{ background-color: {theme.BG_RAISED};"
-            " border-radius: 6px; padding: 10px; }")
+            f"QFrame#repairResultItem {{ background-color:"
+            f" {theme.BG_RAISED}; border-radius: 6px; padding: 10px; }}")
         item_layout = QHBoxLayout(item_frame)
         item_layout.setContentsMargins(15, 10, 15, 10)
         item_layout.setSpacing(15)

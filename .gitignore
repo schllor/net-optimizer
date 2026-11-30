@@ -31,6 +31,7 @@ src/assets/fonts/*.otf
 # ---------- 临时产物：截图 / 预览包 ----------
 .screenshots/
 .trae-html-share-packages/
+.zcode/
 
 # ---------- 虚拟环境 ----------
 .venv/

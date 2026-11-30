@@ -103,17 +103,18 @@ class WindowButton(QWidget):
             window.close()
 
     def paintEvent(self, event):
+        tone = theme.on(self)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
         closing = self.kind == "close"
-        hover_bg = QColor(theme.SURFACE_2)
+        hover_bg = QColor(tone.raised)
         if self._hover:
-            hover_bg = QColor(_CLOSE_HOVER) if closing else QColor("#111114")
+            hover_bg = QColor(_CLOSE_HOVER) if closing else QColor(tone.hover)
             painter.fillRect(self.rect(), hover_bg)
 
         ink = QColor(theme.TEXT_WHITE if (closing and self._hover)
-                     else theme.TEXT_3)
+                     else tone.fg)
         pen = QPen(ink, 1.1)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
@@ -127,7 +128,7 @@ class WindowButton(QWidget):
         elif self.kind == "max":
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(QRectF(cx - 2.5, cy - 4.5, 7, 7))
-            painter.setBrush(hover_bg if self._hover else QColor(theme.VOID))
+            painter.setBrush(hover_bg if self._hover else QColor(tone.bg))
             painter.drawRect(QRectF(cx - 4.5, cy - 2.5, 7, 7))
         else:
             painter.drawLine(QPointF(cx - 4.5, cy - 4.5), QPointF(cx + 4.5, cy + 4.5))
@@ -136,7 +137,11 @@ class WindowButton(QWidget):
 
 
 class TitleBar(QWidget):
-    """窗口标题栏：左侧面包屑，右侧连接状态与三个窗口按钮。"""
+    """窗口标题栏：左侧面包屑，右侧连接状态与三个窗口按钮。
+
+    表面为灰面（theme.ASH）：黑白内容区之间的中间层，占用"剩下的"
+    配比预算；上面的文字与窗口按钮按灰面调色板取色。
+    """
 
     HEIGHT = 44
 
@@ -146,9 +151,12 @@ class TitleBar(QWidget):
         self._press_global = None
         self.setFixedHeight(self.HEIGHT)
         self.setObjectName("appTitleBar")
-        self.setStyleSheet(
-            f"#appTitleBar {{ background-color: {theme.VOID};"
-            f" border-bottom: 1px solid {theme.LINE}; }}")
+        # 普通 QWidget 必须打开 StyledBackground，样式表的背景色才会绘制
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        theme.mark_tone(self, theme.ASH)
+        self.setStyleSheet(theme.translate_qss(
+            f"#appTitleBar {{ background-color: {theme.BG_CARD};"
+            f" border-bottom: 1px solid {theme.LINE}; }}", theme.ASH))
 
         layout = hbox(8, (18, 0, 0, 0), self)
         layout.setAlignment(Qt.AlignVCenter)
@@ -170,9 +178,9 @@ class TitleBar(QWidget):
         self.conn_pill.setObjectName("connPill")
         self.conn_pill.setAttribute(Qt.WA_StyledBackground, True)
         pill_layout = hbox(7, (9, 5, 9, 5), self.conn_pill)
-        self.conn_pill.setStyleSheet(
+        self.conn_pill.setStyleSheet(theme.translate_qss(
             f"#connPill {{ border: 1px solid {theme.LINE}; border-radius: 9px;"
-            " background: transparent; }")
+            " background: transparent; }", theme.ASH))
         self.conn_dot = Dot("warn")
         pill_layout.addWidget(self.conn_dot)
         self.conn_label = lbl("正在检测网络…", 8, theme.TEXT_3, 400, True, 0.8)

@@ -7,8 +7,8 @@ import sys
 
 import pytest
 from core.wifi_check import (
-    parse_netsh_interfaces, parse_netsh_networks, parse_rate_mbps,
-    channel_advice, channel_band, network_band,
+    WiFiChecker, parse_netsh_interfaces, parse_netsh_networks,
+    parse_rate_mbps, channel_advice, channel_band, network_band,
 )
 
 
@@ -177,3 +177,41 @@ def test_channel_advice_current_channel_is_best():
 def test_channel_advice_empty():
     assert channel_advice([]) == ["附近未检测到明显的信道拥堵"]
 
+
+
+def test_parse_netsh_interfaces_prefers_connected_adapter():
+    text = """名称                   : Wi-Fi Direct Virtual Adapter
+状态                   : 已断开连接
+SSID                   :
+BSSID                  :
+
+名称                   : WLAN
+状态                   : 已连接
+SSID                   : Home_5G
+信号                   : 80%
+频道                   : 149
+身份验证               : WPA2-个人
+接收速率(Mbps)         : 1200
+发送速率(Mbps)         : 1200
+"""
+    info = parse_netsh_interfaces(text)
+    assert info["connected"] is True
+    assert info["ssid"] == "Home_5G"
+    assert info["channel"] == 149
+    assert info["auth"] == "WPA2-个人"
+
+
+def test_native_disconnected_is_cross_checked_with_netsh(monkeypatch):
+    checker = WiFiChecker()
+    monkeypatch.setattr(
+        checker, "_native_info",
+        lambda: {"connected": False, "ssid": "", "bssid": "aa:bb"})
+    monkeypatch.setattr(
+        checker, "_get_wifi_netsh",
+        lambda: {"success": True, "connected": True, "ssid": "Home_5G",
+                 "signal_strength": 77, "channel": 36, "_source": "netsh"})
+    info = checker._get_wifi_windows()
+    assert info["connected"] is True
+    assert info["ssid"] == "Home_5G"
+    assert info["_source"] == "netsh"
+    assert "error" not in info

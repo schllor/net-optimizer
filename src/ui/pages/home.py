@@ -5,7 +5,7 @@
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
@@ -58,7 +58,6 @@ class HomePageMixin:
         self.home_score_ring = ScoreRing(142, 0, "HEALTH SCORE")
         health_row.addWidget(self.home_score_ring, 0, Qt.AlignVCenter)
         health_row.addWidget(_vline())
-        health_row.setStretch(1, 0)
 
         detail = vbox(0, (0, 0, 0, 0))
         top = hbox(10, (0, 0, 0, 0))
@@ -124,7 +123,7 @@ class HomePageMixin:
         left.addWidget(throughput, 1)
 
         # ---------------- 右列：当前网络 + 最近事件 ----------------
-        network = Card(16, 0)
+        network = Card(16, 0, tone=theme.INK)
         network_head = hbox(12, (0, 0, 0, 12))
         network_head.addWidget(lbl("当前网络", 11, theme.TEXT_MAIN, 600))
         network_head.addStretch()
@@ -141,7 +140,7 @@ class HomePageMixin:
             network.body.addWidget(self._home_net_row(key))
 
         network.body.addSpacing(10)
-        hint_wrap = Card(0, 0, 8, bg=theme.MINT_DIM, border=theme.LINE)
+        hint_wrap = Card(0, 0, 8)
         self.home_net_hint_card = hint_wrap
         hint = hbox(8, (10, 9, 10, 9))
         hint.addWidget(ic("check", 11, theme.MINT))
@@ -162,12 +161,19 @@ class HomePageMixin:
         events.body.addLayout(self.home_events_body, 1)
         right.addWidget(events, 1)
 
-        # 结果 / 流量更新：页面只订阅，不自己读盘
-        try:
-            self.state.result_published.connect(self._on_home_state_result)
-            self.state.traffic_changed.connect(self._on_home_traffic)
-        except Exception:
-            pass
+        # 结果 / 流量更新：页面只订阅，不自己读盘。
+        # 三条信号分别连接并记录日志，避免一条失败导致整页不再刷新。
+        for signal, slot, name in (
+                (self.state.result_published,
+                 self._on_home_state_result, "result_published"),
+                (self.state.results_cleared,
+                 self._on_home_results_cleared, "results_cleared"),
+                (self.state.traffic_changed,
+                 self._on_home_traffic, "traffic_changed")):
+            try:
+                signal.connect(slot)
+            except Exception:
+                self.logger.exception("连接首页信号失败: %s", name)
 
         self._refresh_home_score()
         self._refresh_home_metrics()
@@ -191,6 +197,14 @@ class HomePageMixin:
     def _home_eyebrow():
         stamp = datetime.now().strftime("%m-%d %H:%M")
         return f"OVERVIEW / {stamp}"
+
+    def _refresh_home_head(self):
+        """切回首页时刷新问候语与日期，避免一直显示启动时的文案。"""
+        head = getattr(self, "home_head", None)
+        if head is None:
+            return
+        head.set_eyebrow(self._home_eyebrow())
+        head.set_title(f"{self._home_greeting()}，看看现在的网络状态。")
 
     @staticmethod
     def _home_greeting():
@@ -245,7 +259,7 @@ class HomePageMixin:
         return None
 
     def _home_events(self):
-        """最近事件：汇总各类历史记录，按时间倒序取前四条。"""
+        """最近事件：只取最近 24 小时，按时间倒序取前四条。"""
         names = {"diagnostic": "网络诊断", "repair": "网络修复",
                  "speed": "网速测试", "dns": "DNS 优化", "wifi": "Wi-Fi 检测"}
         entries = []
@@ -253,11 +267,17 @@ class HomePageMixin:
             history = self.cache.get_all_history() or {}
         except Exception:
             history = {}
+        cutoff = datetime.now() - timedelta(hours=24)
         for category, records in history.items():
             for record in records or []:
                 raw_stamp = str(record.get("timestamp", ""))
-                stamp = (raw_stamp[11:16] if len(raw_stamp) >= 16
-                         else (raw_stamp or "--:--"))
+                try:
+                    parsed = datetime.strptime(raw_stamp, "%Y-%m-%d %H:%M:%S")
+                except (TypeError, ValueError):
+                    continue
+                if parsed < cutoff:
+                    continue
+                stamp = parsed.strftime("%H:%M")
                 result = record.get("result")
                 title = names.get(category, category)
                 if isinstance(result, (list, tuple)):
@@ -275,7 +295,8 @@ class HomePageMixin:
         events = [(stamp, title, summary)
                   for _, stamp, title, summary in entries[:4]]
         if not events:
-            events = [("现在", "暂无历史事件", "完成诊断或测速后会在这里留下记录")]
+            events = [("现在", "最近 24 小时暂无事件",
+                       "完成诊断或测速后会在这里留下记录")]
         return events
 
     @staticmethod
@@ -315,21 +336,28 @@ class HomePageMixin:
         for index, (time_text, title, desc) in enumerate(self._home_events()):
             if index:
                 layout.addWidget(hline())
-            layout.addWidget(self._event_row(time_text, title, desc))
-        layout.addStretch()
+            row = self._event_row(time_text, title, desc)
+            row.setCursor(Qt.PointingHandCursor)
+            row.setToolTip("点击查看完整历史记录")
+            row.mouseReleaseEvent = (
+                lambda event: self._switch_page("history")
+                if event.button() == Qt.LeftButton else None)
+            layout.addWidget(row)
         layout.addWidget(self._event_hint())
+        layout.addStretch()
 
     def _home_refresh(self):
+        self._home_refresh_pending = True
         try:
             self._refresh_snapshot(force=True)
         except Exception:
-            pass
+            self._home_refresh_pending = False
         self._refresh_home_score()
         self._refresh_home_metrics()
         self._refresh_home_network()
-        self._set_status("数据已刷新")
+        self._set_status("正在刷新网络状态…", "info")
         try:
-            self._notify("数据已刷新", "ok")
+            self._notify("正在刷新网络状态…", "info")
         except Exception:
             pass
 
@@ -373,7 +401,9 @@ class HomePageMixin:
                 note.setText("OFFLINE")
         hint = getattr(self, "home_net_hint", None)
         if hint is not None:
-            if snap.online:
+            if getattr(snap, "error", ""):
+                hint.setText(f"网络状态读取异常：{snap.error}")
+            elif snap.online:
                 hint.setText(f"{snap.summary}，网络可用")
             elif snap.kind == "none":
                 hint.setText("未检测到网络连接，请检查网线或 Wi-Fi 开关")
@@ -382,11 +412,30 @@ class HomePageMixin:
 
         card = getattr(self, "home_net_hint_card", None)
         if card is not None:
-            bg = theme.MINT_DIM if snap.online else theme.AMBER_DIM
-            border = theme.LINE if snap.online else theme.AMBER_LINE
+            t = theme.on(card)
+            healthy = bool(snap.online) and not getattr(snap, "error", "")
+            bg = t.ok_tint if healthy else t.warn_tint
+            border = t.line if healthy else t.warn_line
             card.setStyleSheet(
                 f"QFrame#kitCard {{ background-color: {bg};"
                 f" border: 1px solid {border}; border-radius: 8px; }}")
+
+    def _refresh_home_network_failed(self, message=""):
+        """快照读取失败：结束「读取中…」状态，给出可重试的提示。"""
+        labels = getattr(self, "_home_net_labels", None)
+        if labels:
+            for key in ("连接方式", "Wi-Fi 名称", "频段 / 信道",
+                        "本机地址", "默认网关", "DNS", "协商速率"):
+                if key in labels:
+                    labels[key].setText("—")
+            labels["连接方式"].setText("读取失败")
+        hint = getattr(self, "home_net_hint", None)
+        if hint is not None:
+            hint.setText(message or "网络状态读取失败，可稍后按 F5 重试")
+        note = getattr(self, "home_net_note", None)
+        if note is not None:
+            note.setText("UNKNOWN")
+        self._set_status("网络状态读取失败，可稍后重试", "warn", 5000)
 
     def _refresh_home_metrics(self):
         """把最近一次真实采样/诊断/Wi-Fi 结果写进健康卡。"""
@@ -428,6 +477,12 @@ class HomePageMixin:
             self._rebuild_home_events()
         elif kind == "repair":
             self._rebuild_home_events()
+
+    def _on_home_results_cleared(self):
+        """清空历史后，首页不再展示内存中的旧结论。"""
+        self._refresh_home_score()
+        self._refresh_home_metrics()
+        self._rebuild_home_events()
 
     def _on_home_traffic(self, _up, _down):
         self._refresh_home_chart()
@@ -551,6 +606,7 @@ class HomePageMixin:
             ring.set_unknown("HEALTH SCORE")
             if pill is not None:
                 pill.setText("待检测")
+                pill.set_tone("dim")
             if note is not None:
                 note.setText("尚未体检 · 点击右上角「开始体检」")
             return
@@ -569,6 +625,8 @@ class HomePageMixin:
         if pill is not None:
             pill.setText("优秀" if score >= 90 else
                          "良好" if score >= 75 else "待优化")
+            pill.set_tone("ok" if score >= 90 else
+                          "warn" if score >= 75 else "error")
         if note is not None:
             stamp = ""
             try:

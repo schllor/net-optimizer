@@ -44,9 +44,23 @@ def app(qtapp):
 
 # ---------------------------------------------------------------- 主窗口
 @pytest.fixture
-def window(app):
-    """按需创建 MainWindow，yield 后 stop 后台线程并 close。"""
+def window(app, tmp_path, monkeypatch):
+    """按需创建 MainWindow，yield 后 stop 后台线程并 close。
+
+    每个测试使用独立的 settings.json，避免“上次页面”等持久化状态
+    让测试结果依赖上一次运行。
+    """
+    import core.settings as settings_mod
     from ui.main_window import MainWindow
+
+    monkeypatch.setattr(
+        settings_mod, "default_path",
+        lambda: str(tmp_path / "settings.json"))
+    # UI 测试不依赖真实网络与系统托盘：跳过快照采集，避免每次建窗/关窗
+    # 都等待系统命令与后台线程。
+    monkeypatch.setattr(MainWindow, "_refresh_snapshot",
+                        lambda self, force=False: None)
+    monkeypatch.setattr(MainWindow, "_setup_tray", lambda self: None)
 
     win = MainWindow()
     try:
@@ -61,15 +75,32 @@ def window(app):
         sampler = getattr(win, "net_sampler", None)
         if sampler is not None and sampler.isRunning():
             try:
-                sampler.quit()
+                sampler.stop()
                 sampler.wait(1500)
             except RuntimeError:
                 pass
         win.close()
+        win.deleteLater()
+        # 处理延迟删除，避免上百个窗口/定时器在整套测试中累积拖慢后续用例
+        from PySide6.QtCore import QEvent
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
         app.processEvents()
 
 
 # ---------------------------------------------------------------- 工具
+@pytest.fixture(autouse=True)
+def reset_theme_scheme():
+    """每个用例结束后把全局主题恢复为深色，避免跨用例污染。"""
+    yield
+    try:
+        from core import theme
+
+        if theme.current_scheme() != "dark":
+            theme.apply_scheme("dark")
+    except Exception:
+        pass
+
+
 def wait_until(app, predicate, timeout=2.0, interval=0.01):
     """推进事件循环直到 predicate() 为真或超时；超时返回假。
 

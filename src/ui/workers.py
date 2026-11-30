@@ -19,8 +19,26 @@ from core.dns_optimizer import DNSOptimizer
 from core.wifi_check import WiFiChecker
 
 
+def worker_running(worker):
+    """安全判断 worker 是否仍在运行。
+
+    QThread 被 deleteLater 回收后再访问 isRunning() 会抛 Shiboken
+    RuntimeError；页面守卫统一走这里，避免二次点击时炸到全局 excepthook。
+    """
+    if worker is None:
+        return False
+    try:
+        return bool(worker.isRunning())
+    except (RuntimeError, AttributeError):
+        return False
+
+
 class TaskWorker(QThread):
-    """后台任务基类：统一结果、异常与取消通道。"""
+    """后台任务基类：统一结果、异常与取消通道。
+
+    ``error_message`` 保存失败原因，``was_cancelled`` 标记用户取消，
+    页面据此区分「失败」与「取消」，避免把取消当成失败或反之。
+    """
 
     done = Signal(object)
     failed = Signal(str, str)
@@ -29,6 +47,8 @@ class TaskWorker(QThread):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._cancel_event = threading.Event()
+        self.error_message = ""
+        self.was_cancelled = False
 
     def cancel(self):
         """请求取消：子类在长循环里检查 is_cancelled()。"""
@@ -42,13 +62,23 @@ class TaskWorker(QThread):
         return None
 
     def run(self):
+        self.error_message = ""
+        self.was_cancelled = False
+        # 线程启动前就点了取消：不要再执行耗时任务
+        if self.is_cancelled():
+            self.was_cancelled = True
+            self.cancelled.emit()
+            self.done.emit(None)
+            return
         try:
             result = self.execute()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 统一转成 UI 可读错误
+            self.error_message = str(e) or type(e).__name__
             self.failed.emit(f"任务执行失败：{e}", repr(e))
             self.done.emit(None)
             return
         if self.is_cancelled():
+            self.was_cancelled = True
             self.cancelled.emit()
         self.done.emit(result)
 
@@ -89,7 +119,7 @@ class RepairWorker(TaskWorker):
 
 
 class SpeedTestWorker(TaskWorker):
-    """测速工作线程"""
+    """测速工作线程：先选节点，再跑延迟/下载/上传。"""
     progress = Signal(int)
     status = Signal(str)
     live = Signal(float)
@@ -101,6 +131,8 @@ class SpeedTestWorker(TaskWorker):
         self.settings = Settings()
 
     def execute(self):
+        from core.speed_servers import select_server
+
         def progress_cb(percent):
             self.progress.emit(percent)
 
@@ -115,6 +147,26 @@ class SpeedTestWorker(TaskWorker):
             if mbps > 0:
                 self.upline.emit(mbps)
 
+        self.settings = Settings()
+        mode = str(self.settings.get("speed_server_mode", "auto") or "auto")
+        custom = str(self.settings.get("speed_server_url", "") or "")
+        try:
+            server, _probes = select_server(
+                mode=mode, custom_text=custom,
+                status_callback=status_cb, cancel=self.tester._cancel)
+        except Exception:  # noqa: BLE001 - 选点失败仍可用内置节点测速
+            server = None
+        if self.is_cancelled():
+            return None
+        if server is not None:
+            self.tester.set_server(server)
+        self.tester.config.update({
+            "data_cap_mb": self.settings.get_int(
+                "speed_data_cap_mb", 300, 100, 2000),
+            "ignore_proxy": self.settings.get_bool(
+                "speed_ignore_proxy", True),
+            "fetch_ip": True,
+        })
         return self.tester.run_full_test(
             progress_cb, status_cb, live_cb, uplive_cb,
             duration=self.settings.get("speed_dl_seconds", 8),
@@ -224,6 +276,7 @@ class DownloadWorker(TaskWorker):
             self.d.start()
         except Exception as e:
             # 探测/启动阶段的异常也写入 error，便于 UI 呈现
+            self.error_message = str(e)
             with self.d._cond_lock:
                 if not self.d.error:
                     self.d.error = str(e)

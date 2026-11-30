@@ -8,24 +8,25 @@ from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QGridLayout, QInputDialog, QLabel,
+    QApplication, QFrame, QGridLayout, QInputDialog, QLabel,
     QLineEdit, QMenu, QMessageBox, QWidget,
 )
 
 import core.theme as theme
 from ui.kit import (
-    Avatar, Card, ghost_button, hbox, hline, ic, lbl, mono, page_head,
+    Avatar, Card, ComboBox, ghost_button, hbox, hline, ic, lbl, mono, page_head,
     primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
-from ui.workers import DeviceScanWorker
+from ui.workers import DeviceScanWorker, worker_running
 
 
 def _badge(text, color=theme.TEXT_3, border=theme.LINE, bg=None):
     badge = QFrame()
+    badge.setObjectName("devBadge")
     badge.setStyleSheet(
-        f"QFrame {{ border: 1px solid {border}; border-radius: 4px;"
-        f" background-color: {bg or 'transparent'}; }}")
+        f"QFrame#devBadge {{ border: 1px solid {border};"
+        f" border-radius: 4px; background-color: {bg or 'transparent'}; }}")
     layout = hbox(0, (5, 3, 5, 3), badge)
     layout.addWidget(lbl(text, 9, color, 400, True, 0.5))
     return badge
@@ -41,14 +42,18 @@ class DevicesPageMixin:
 
         self.dev_scan_btn = ghost_button("扫描设备")
         self.dev_scan_btn.clicked.connect(self._start_devices_scan)
+        self.dev_cancel_btn = ghost_button("取消扫描")
+        self.dev_cancel_btn.clicked.connect(self._cancel_devices_scan)
+        self.dev_cancel_btn.hide()
         rules_btn = primary_button("限速规则")
         rules_btn.clicked.connect(self._show_bandwidth_rules)
         self.dev_head = page_head(
             "DEVICES / LAN OVERVIEW",
             "看看局域网里都有谁。",
             "扫描前不会显示设备；扫描只读取系统邻居表，不会修改路由器。",
-            [self.dev_scan_btn, rules_btn])
+            [self.dev_cancel_btn, self.dev_scan_btn, rules_btn])
         root.addWidget(self.dev_head)
+        self._scanned_once = False
 
         root.addWidget(self._create_stat_strip())
 
@@ -66,9 +71,8 @@ class DevicesPageMixin:
         table_head = hbox(10, (0, 0, 0, 14))
         table_head.addWidget(lbl("局域网设备", 11, theme.TEXT_MAIN, 600))
         table_head.addStretch()
-        self.dev_filter = QComboBox()
-        self.dev_filter.addItems(["全部设备", "仅在线", "仅离线"])
-        self.dev_filter.setFixedWidth(96)
+        self.dev_filter = ComboBox(["全部设备", "仅在线", "仅离线"])
+        self.dev_filter.setFixedWidth(112)
         self.dev_filter.currentIndexChanged.connect(self._refresh_devices_view)
         table_head.addWidget(self.dev_filter)
         table.body.addLayout(table_head)
@@ -89,7 +93,8 @@ class DevicesPageMixin:
         left.addWidget(table, 1)
 
         # ---------------- 右：未知设备 + 说明 ----------------
-        unknown_card = Card(16, 0, radius=14, bg=theme.AMBER_DIM,
+        unknown_card = Card(16, 0, radius=14, tone=theme.INK,
+                            bg=theme.TONES[theme.INK].warn_tint,
                             border=theme.AMBER_LINE)
         unknown_head = hbox(10, (0, 0, 0, 0))
         unknown_head.addWidget(lbl("UNKNOWN DEVICE", 8, theme.WARNING, 400,
@@ -148,8 +153,9 @@ class DevicesPageMixin:
     # ---------------------------------------------------------------- 统计
     def _create_stat_strip(self):
         strip = QFrame()
+        strip.setObjectName("devStatStrip")
         strip.setStyleSheet(
-            f"QFrame {{ background-color: {theme.LINE};"
+            f"QFrame#devStatStrip {{ background-color: {theme.LINE};"
             f" border: 1px solid {theme.LINE}; border-radius: 12px; }}")
         row = hbox(1, (0, 0, 0, 0), strip)
         self.dev_stat_labels = {}
@@ -161,6 +167,7 @@ class DevicesPageMixin:
         )
         for index, (key, caption, value, unit, color) in enumerate(cells):
             cell = QFrame()
+            cell.setObjectName("devStatCell")
             corners = ""
             if index == 0:
                 corners = ("border-top-left-radius: 11px;"
@@ -169,7 +176,7 @@ class DevicesPageMixin:
                 corners = ("border-top-right-radius: 11px;"
                            " border-bottom-right-radius: 11px;")
             cell.setStyleSheet(
-                f"QFrame {{ background-color: {theme.SURFACE};"
+                f"QFrame#devStatCell {{ background-color: {theme.SURFACE};"
                 f" border: none; {corners} }}")
             box = vbox(0, (14, 11, 14, 11), cell)
             box.addWidget(lbl(caption, 9, theme.TEXT_3, 400, False, 0.6))
@@ -198,8 +205,9 @@ class DevicesPageMixin:
 
     def _dev_table_head(self):
         head = QFrame()
+        head.setObjectName("devTableHead")
         head.setStyleSheet(
-            f"QFrame {{ background: transparent; border: none;"
+            f"QFrame#devTableHead {{ background: transparent; border: none;"
             f" border-bottom: 1px solid {theme.LINE}; }}")
         grid = self._dev_grid(head)
         grid.setContentsMargins(0, 0, 0, 8)
@@ -287,45 +295,79 @@ class DevicesPageMixin:
                     d, w.mapToGlobal(pos)))
             row.mouseDoubleClickEvent = lambda event, d=dev: self._rename_device(d)
             row.setToolTip("双击重命名 · 右键更多操作")
+            row.setFocusPolicy(Qt.StrongFocus)
+            row.setAccessibleName(
+                f"{self._device_display_name(dev)} {dev.get('ip', '')}")
+
+            def on_key(event, d=dev, w=row):
+                if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                    self._rename_device(d)
+                    event.accept()
+                elif event.key() == Qt.Key_Menu:
+                    self._device_menu(d, w.mapToGlobal(w.rect().center()))
+                    event.accept()
+                else:
+                    event.ignore()
+
+            row.keyPressEvent = on_key
 
         self.dev_list_layout.insertWidget(self.dev_list_layout.count() - 1, row)
         return row
 
     def _device_menu(self, dev, global_pos):
         menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose, True)
         menu.addAction("重命名", lambda: self._rename_device(dev))
         menu.addAction("复制 MAC", lambda: self._copy_mac(dev))
         if not dev.get("self"):
             menu.addAction("限速指引", lambda: self._confirm_limit_device(dev))
             menu.addAction("封禁指引", lambda: self._confirm_block_device(dev))
         menu.exec(global_pos)
+        menu.deleteLater()
 
     def _copy_mac(self, dev):
+        mac = str(dev.get("mac", "") or "").strip()
+        if not mac:
+            self._set_status("该设备没有可复制的 MAC 地址", "warn", 5000)
+            self._notify("该设备没有 MAC 地址", "warn")
+            return
         try:
-            QApplication.clipboard().setText(dev.get("mac", ""))
-            self._set_status(f"已复制 MAC：{dev.get('mac', '')}")
+            QApplication.clipboard().setText(mac)
+            self._set_status(f"已复制 MAC：{mac}", "ok")
             self._notify("MAC 地址已复制", "ok")
         except Exception:
-            self._set_status("复制 MAC 失败")
+            self._set_status("复制 MAC 失败", "error", 5000)
 
     def _update_dev_footer(self):
         total = len(self._devices)
         online = sum(1 for d in self._devices if d.get("online"))
         offline = max(0, total - online)
+        stamp = getattr(self, "_last_scan_at", None)
         if self._devices:
             self.dev_foot_note.setText(
                 f"在线 {online} 台 · 离线 {offline} 台"
                 if offline else f"共 {total} 台，全部在线")
+            if stamp is not None:
+                self.dev_last_scan.setText(
+                    "LAST SCAN " + stamp.strftime("%H:%M"))
+        elif stamp is not None:
+            self.dev_foot_note.setText("本次没有发现设备")
             self.dev_last_scan.setText(
-                "LAST SCAN " + datetime.now().strftime("%H:%M"))
+                "LAST SCAN " + stamp.strftime("%H:%M"))
         else:
             self.dev_foot_note.setText("尚未扫描")
             self.dev_last_scan.setText("LAST SCAN --:--")
 
     # ---------------------------------------------------------------- 扫描
     def _start_devices_scan(self):
-        self._devices = []
+        if worker_running(getattr(self, "_dev_worker", None)):
+            self._set_status("设备扫描正在进行中", "warn")
+            return
+        # 重新扫描期间保留上一次的真实列表，失败/取消时不至于清空
+        self._refresh_devices_view()
         self.dev_scan_btn.setEnabled(False)
+        self.dev_cancel_btn.setEnabled(True)
+        self.dev_cancel_btn.show()
         self.dev_scan_btn.setText("扫描中…")
         self.dev_head.set_title("正在扫描局域网…")
         self.dev_head.set_desc("读取系统邻居表并用 ARP 确认在线状态，通常需要 2–5 秒。")
@@ -335,20 +377,46 @@ class DevicesPageMixin:
         self._dev_worker = w
         self._start_worker(w)
 
+    def _cancel_devices_scan(self):
+        worker = getattr(self, "_dev_worker", None)
+        if worker_running(worker):
+            worker.cancel()
+            self.dev_cancel_btn.setEnabled(False)
+            self._set_status("正在取消设备扫描…", "warn")
+
     def _on_devices_scanned(self, devs):
         self.dev_scan_btn.setEnabled(True)
         self.dev_scan_btn.setText("重新扫描")
+        self.dev_cancel_btn.hide()
+        worker = getattr(self, "_dev_worker", None)
+        cancelled = bool(getattr(worker, "was_cancelled", False))
+        error = str(getattr(worker, "error_message", "") or "")
+        self._dev_worker = None
+        if cancelled:
+            self._refresh_devices_view()
+            self.dev_head.set_title("扫描已取消")
+            self.dev_head.set_desc("正在进行的局域网扫描已停止，可重新扫描。")
+            self._set_status("设备扫描已取消", "warn")
+            return
         if devs is None:
-            self.dev_head.set_title("扫描未完成")
-            self.dev_head.set_desc("请确认设备与本机处于同一局域网后重试。")
-            self._set_status("设备扫描未完成，请重试")
+            self._refresh_devices_view()
+            self.dev_head.set_title("扫描未完成（保留上次结果）")
+            self.dev_head.set_desc(
+                f"扫描失败：{error}" if error
+                else "请确认设备与本机处于同一局域网后重试。")
+            self._set_status(
+                f"设备扫描失败：{error or '未知错误'}", "error", 6000)
+            self._notify(f"设备扫描失败：{error or '未知错误'}", "error")
             return
         self._devices = list(devs)
+        self._scanned_once = True
+        self._last_scan_at = datetime.now()
         elapsed = 0.0
         if getattr(self, "_scan_started", None) is not None:
-            elapsed = (datetime.now() - self._scan_started).total_seconds()
+            elapsed = (self._last_scan_at - self._scan_started).total_seconds()
         self._scan_elapsed = elapsed
         self._refresh_devices_view()
+        self._set_status(f"扫描完成：{len(self._devices)} 台设备", "ok")
         self._notify(f"扫描完成：{len(self._devices)} 台设备", "ok")
 
     def _refresh_devices_view(self):
@@ -427,8 +495,13 @@ class DevicesPageMixin:
         bl.setAlignment(Qt.AlignCenter)
 
         icon = ic("devices", 32, theme.TEXT_3)
-        title = lbl("尚未扫描设备" if not self._devices else "当前筛选条件下没有设备",
-                    11, theme.TEXT_MAIN, 500, align=Qt.AlignCenter)
+        if not self._devices:
+            title_text = ("本次没有发现设备" if getattr(
+                self, "_scanned_once", False) else "尚未扫描设备")
+        else:
+            title_text = "当前筛选条件下没有设备"
+        title = lbl(title_text, 11, theme.TEXT_MAIN, 500,
+                    align=Qt.AlignCenter)
         desc = lbl("点击上方「扫描设备」，确认设备与本机处于同一局域网。",
                    10, theme.TEXT_3, 400, False, 0, wrap=True,
                    align=Qt.AlignCenter)
@@ -486,8 +559,13 @@ class DevicesPageMixin:
             QLineEdit.Normal, current)
         if not ok:
             return
-        self.cache.save_device_alias(mac, text)
-        self._refresh_devices_view()
+        if self.cache.save_device_alias(mac, text):
+            self._refresh_devices_view()
+        else:
+            self._set_status(
+                f"保存设备名称失败：{getattr(self.cache, 'last_error', '')}",
+                "error", 6000)
+            self._notify("设备名称未保存，请检查数据目录权限", "error")
 
     def _confirm_limit_device(self, dev):
         name = self._device_display_name(dev)

@@ -1,19 +1,24 @@
-"""网络质量测量：延迟统计、HTTP 首字节延迟、稳定窗口吞吐。
+"""网络质量测量：延迟统计、HTTP 首字节延迟、稳定窗口吞吐与网络质量评级。
 
 不含 Qt、不读配置，方便单独测试。方法学参考：
   - 延迟用 P50/P95 而不是单次平均值（namebench / GRC DNS Benchmark 的样本思想）；
   - 抖动按 RFC 3550 平滑公式，连续采样差的指数平均；
   - 吞吐用「多流同时活跃的最大 N 秒窗口」，并跳过开头的 TCP 慢启动期，
-    避免低链接开局把均值拉低（cloudflare/speedtest 的多流 + 稳定窗口思路）。
+    避免低链接开局把均值拉低（cloudflare/speedtest 的多流 + 稳定窗口思路）；
+  - 吞吐单位统一为 SI Mbps（bit/s ÷ 1e6），与 LibreSpeed / Ookla 口径一致；
+  - 满载延迟（loaded latency）在上下行压满时持续采样，附加延迟按
+    Waveform / Cloudflare 的 bufferbloat A+~F 分档。
 """
 
 import http.client
+import math
 import re
 import socket
 import ssl
 import threading
 import time
 import urllib.parse
+import uuid
 from collections import deque
 from dataclasses import asdict, dataclass
 
@@ -126,17 +131,29 @@ def icmp_latency(host, count=5, timeout_ms=2000, cancel=None):
     }
 
 
-def _http_connection(parsed, timeout):
+def http_connection(parsed, timeout):
+    """按 URL 的 scheme 建立 HTTP(S) 连接（不走系统代理）。"""
     if parsed.scheme == "https":
         return http.client.HTTPSConnection(
             parsed.netloc, timeout=timeout, context=ssl.create_default_context())
     return http.client.HTTPConnection(parsed.netloc, timeout=timeout)
 
 
-def http_latency(url, samples=6, timeout=2.0, cancel=None):
+# 兼容旧调用点（模块内曾用下划线命名）
+_http_connection = http_connection
+
+
+def with_cache_buster(url):
+    """给 URL 追加随机参数，避免 CDN / 浏览器缓存命中干扰计时。"""
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}r={uuid.uuid4().hex[:12]}"
+
+
+def http_latency(url, samples=6, timeout=2.0, cancel=None, cache_bust=True):
     """用 HTTP 首字节时间（TTFB）测量延迟，连接复用，不受 ICMP 限速影响。
 
     计时从发出请求到收到响应首字节；建连（TCP/TLS 握手）发生在计时之外。
+    丢包率只统计**实际发起**的采样，取消后不会把未测样本算成丢包。
     返回 {"url", "samples", "stats", "success"}。
     """
     parsed = urllib.parse.urlsplit(url)
@@ -150,18 +167,20 @@ def http_latency(url, samples=6, timeout=2.0, cancel=None):
         "Connection": "keep-alive",
     }
     latencies = []
-    sent = max(1, int(samples))
+    attempts = 0
     conn = None
     try:
-        for _ in range(sent):
+        for _ in range(max(1, int(samples))):
             if cancel is not None and cancel.is_set():
                 break
+            attempts += 1
+            request_path = with_cache_buster(path) if cache_bust else path
             try:
                 if conn is None:
                     conn = _http_connection(parsed, timeout)
                     conn.connect()
                 start = time.perf_counter()
-                conn.request("GET", path, headers=headers)
+                conn.request("GET", request_path, headers=headers)
                 resp = conn.getresponse()
                 resp.read(1)
                 latencies.append((time.perf_counter() - start) * 1000)
@@ -186,9 +205,137 @@ def http_latency(url, samples=6, timeout=2.0, cancel=None):
     return {
         "url": url,
         "samples": latencies,
-        "stats": summarize(latencies, sent=sent),
+        "stats": summarize(latencies, sent=attempts),
         "success": bool(latencies),
     }
+
+
+def loaded_latency_probe(url, stop_event, interval=0.4, timeout=2.0,
+                         max_samples=48, cache_bust=True):
+    """在上下行满载期间持续测量延迟（loaded latency）。
+
+    与 ``http_latency`` 一样使用 keep-alive + TTFB，但会一直采样到
+    ``stop_event`` 被置位，用于计算「满载时的额外延迟」（bufferbloat）。
+    返回 {"samples", "stats", "success"}。
+    """
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+        "Connection": "keep-alive",
+    }
+    samples = []
+    attempts = 0
+    conn = None
+    try:
+        while not stop_event.is_set() and attempts < max_samples:
+            attempts += 1
+            request_path = with_cache_buster(path) if cache_bust else path
+            try:
+                if conn is None:
+                    conn = _http_connection(parsed, timeout)
+                    conn.connect()
+                start = time.perf_counter()
+                conn.request("GET", request_path, headers=headers)
+                resp = conn.getresponse()
+                resp.read(1)
+                samples.append((time.perf_counter() - start) * 1000)
+                resp.read()
+                if resp.will_close:
+                    conn.close()
+                    conn = None
+            except (OSError, http.client.HTTPException, ValueError):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    conn = None
+            stop_event.wait(interval)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    return {
+        "samples": samples,
+        "stats": summarize(samples, sent=attempts),
+        "success": bool(samples),
+    }
+
+
+def bufferbloat_grade(added_ms):
+    """按满载附加延迟给出 bufferbloat 等级（Waveform / Cloudflare 口径）。"""
+    try:
+        value = float(added_ms)
+    except (TypeError, ValueError):
+        return "unknown"
+    if value < 0:
+        value = 0.0
+    if value < 30:
+        return "A+"
+    if value < 60:
+        return "A"
+    if value < 100:
+        return "B"
+    if value < 200:
+        return "C"
+    if value < 400:
+        return "D"
+    return "F"
+
+
+def throughput_bins(samples, bin_seconds=0.25, ramp=0.0):
+    """把 (timestamp, bytes, streams) 事件按时间分箱，返回每箱 Mbps 列表。
+
+    跳过开头 ``ramp`` 秒（TCP 慢启动），忽略尾部不足半箱的空洞。
+    """
+    events = [(float(t), int(b)) for t, b, _s in (samples or []) if b and b > 0]
+    if not events:
+        return []
+    t0 = min(t for t, _ in events)
+    bins = {}
+    for timestamp, nbytes in events:
+        index = int((timestamp - t0) / bin_seconds)
+        bins[index] = bins.get(index, 0) + nbytes
+    first = int(math.ceil(max(0.0, ramp) / bin_seconds))
+    values = []
+    for index in sorted(bins):
+        if index < first:
+            continue
+        values.append(bins[index] * 8 / bin_seconds / 1e6)
+    return values
+
+
+def stability_cv(values):
+    """按分箱速率的变异系数评价链路稳定性。
+
+    返回 {"cv": 0.08, "grade": "good", "samples": 12}；
+    样本不足 3 个时 grade 为 ``unknown``（不做结论）。
+    """
+    samples = [float(v) for v in (values or []) if v and v > 0]
+    count = len(samples)
+    if count < 3:
+        return {"cv": 0.0, "grade": "unknown", "samples": count}
+    mean = sum(samples) / count
+    if mean <= 0:
+        return {"cv": 0.0, "grade": "unknown", "samples": count}
+    variance = sum((v - mean) ** 2 for v in samples) / count
+    cv = math.sqrt(variance) / mean
+    if cv < 0.05:
+        grade = "excellent"
+    elif cv < 0.10:
+        grade = "good"
+    elif cv < 0.20:
+        grade = "fair"
+    else:
+        grade = "poor"
+    return {"cv": round(cv, 3), "grade": grade, "samples": count}
 
 
 def stable_throughput(samples, window=3.0, ramp=0.6, bin_seconds=0.25):
@@ -212,21 +359,26 @@ def stable_throughput(samples, window=3.0, ramp=0.6, bin_seconds=0.25):
         slot = bins.setdefault(idx, [0, set()])
         slot[0] += nbytes
         slot[1].add(streams)
-    last_idx = max(bins)
+    # 只使用完整分箱：首尾半截箱会把收尾/启动的落差算进稳定性
+    last_full = int(span / bin_seconds)
     ramp_bins = int(round(max(0.0, ramp) / bin_seconds))
-    start_idx = ramp_bins if last_idx >= ramp_bins else 0
-    usable = {i: v for i, v in bins.items() if i >= start_idx} or bins
+    usable_idx = [i for i in bins if i >= ramp_bins and i < last_full]
+    if not usable_idx:
+        usable_idx = sorted(bins)
+    usable = {i: bins[i] for i in usable_idx}
 
     span_bins = max(1, int(round(window / bin_seconds)))
-    max_start = max(usable)
-    best_bytes, best_start = 0, min(usable)
-    first = min(usable)
+    first, last = min(usable), max(usable)
+    max_start = last - span_bins + 1
+    if max_start < first:
+        max_start = first
+    best_bytes, best_start = 0, first
     for start in range(first, max_start + 1):
         total = sum(usable.get(i, [0, set()])[0]
                     for i in range(start, start + span_bins))
         if total > best_bytes:
             best_bytes, best_start = total, start
-    covered = min(span_bins, max_start - best_start + 1)
+    covered = min(span_bins, last - best_start + 1)
     effective = max(covered * bin_seconds, bin_seconds)
     streams = set()
     for i in range(best_start, best_start + covered):
@@ -234,8 +386,19 @@ def stable_throughput(samples, window=3.0, ramp=0.6, bin_seconds=0.25):
 
     peak = 0.0
     for i, (nbytes, _s) in usable.items():
-        peak = max(peak, nbytes / bin_seconds * 8 / (1024 * 1024))
-    mbps = best_bytes / effective * 8 / (1024 * 1024)
+        peak = max(peak, nbytes / bin_seconds * 8 / 1e6)
+    mbps = best_bytes / effective * 8 / 1e6
+    # 稳定窗口内逐箱速率：稳定性评级只应看被采信的这段，不含爬坡与收尾
+    fine_rates = [
+        usable.get(i, [0, set()])[0] / bin_seconds * 8 / 1e6
+        for i in range(best_start, best_start + covered)
+    ]
+    # 0.5s 粒度做稳定性：0.25s 分箱在长 RTT 链路上会被 TCP 突发放大
+    group = max(1, int(round(0.5 / bin_seconds)))
+    rates = [
+        sum(fine_rates[i:i + group]) / len(fine_rates[i:i + group])
+        for i in range(0, len(fine_rates), group)
+    ]
     return {
         "success": True,
         "mbps": round(mbps, 1),
@@ -244,6 +407,7 @@ def stable_throughput(samples, window=3.0, ramp=0.6, bin_seconds=0.25):
         "peak_mbps": round(peak, 1),
         "streams": len(streams),
         "span": round(max(0.0, span), 2),
+        "rates": rates,
     }
 
 
@@ -273,7 +437,7 @@ class ThroughputMeter:
                 covered = max(timestamp - self._recent[0][0], 0.25)
             else:
                 covered = self._recent_window
-            rate = sum(b for _, b in self._recent) / covered * 8 / (1024 * 1024)
+            rate = sum(b for _, b in self._recent) / covered * 8 / 1e6
             self._last_rate = rate
             if rate > self._peak:
                 self._peak = rate

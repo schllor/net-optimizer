@@ -57,6 +57,32 @@ def _setup_icon(app):
         app.setWindowIcon(QIcon(icon_path))
 
 
+def _install_excepthook():
+    """把 GUI 槽里的未捕获异常写入日志，并在界面上给一条提示。"""
+    import traceback
+    from core.logger import get_logger
+
+    def hook(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        detail = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            get_logger().error("未捕获异常:\n%s", detail)
+        except Exception:
+            pass
+        app = QApplication.instance()
+        window = getattr(app, "_main_window", None) if app is not None else None
+        notifier = getattr(window, "_notify", None)
+        if callable(notifier):
+            try:
+                notifier(f"操作失败：{exc}", "error", 6000)
+            except Exception:
+                pass
+
+    sys.excepthook = hook
+
+
 def main():
     """主函数"""
     # 125%/150% 等非整数缩放下保留真实比例，避免界面文字发虚或被截断
@@ -70,8 +96,10 @@ def main():
     app.setStyle("Fusion")
     _setup_font(app)
     _setup_icon(app)
+    _install_excepthook()
 
     window = MainWindow()
+    app._main_window = window
     window.show()
 
     sys.exit(app.exec())

@@ -195,3 +195,248 @@ def test_pick_source_skips_dead_and_cooling():
     assert d._pick_source_locked() == -1
     assert d._has_usable_source_locked() is False
     assert d._all_sources_dead_locked() is False  # 只是冷却，不是永久失效
+
+
+def test_lane_snapshot_exposes_real_segments():
+    d = Downloader("https://example.com/f.zip", ".", max_workers=4)
+    d.total_size = 8 * 1024 * 1024
+    d.supports_range = True
+    d._init_segments()
+    d._segs[0].pos += 1024
+    segments, total = d.lane_snapshot(16)
+    assert total == d.total_size
+    assert segments
+    assert [item[0] for item in segments] == sorted(
+        item[0] for item in segments)
+    for start, pos, end in segments:
+        assert 0 <= start <= pos <= end <= total
+
+
+def test_pause_longer_than_idle_timeout_is_not_aborted(
+        tmp_path, net_env, monkeypatch):
+    """用户暂停不应被停滞看门狗误判为失败。"""
+    monkeypatch.setattr(downloader, "IDLE_TIMEOUT", 0.4)
+    data = random.Random(321).randbytes(FILE_SIZE)
+    srv, _state, url = _start_server(data, rate=RATE)
+    try:
+        d = Downloader(url, str(tmp_path), max_workers=4)
+        th = threading.Thread(target=d.start, kwargs={"timeout": 60},
+                              daemon=True)
+        th.start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and d.done_bytes <= 0:
+            time.sleep(0.03)
+        assert d.done_bytes > 0
+        d.pause()
+        time.sleep(0.9)          # 超过 monkeypatch 的 IDLE_TIMEOUT
+        assert d.error is None, d.error
+        assert d.is_cancelled() is False
+        d.resume()
+        th.join(60)
+        assert not th.is_alive()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert d.completed, d.error
+    assert _sha256_file(d.filepath) == hashlib.sha256(data).hexdigest()
+
+
+def test_missing_target_file_does_not_trust_stale_resume(tmp_path, net_env):
+    size = 6 * 1024 * 1024
+    rate = 1024 * 1024
+    data = random.Random(654).randbytes(size)
+    srv, _state, url = _start_server(data, rate=rate)
+    try:
+        d = Downloader(url, str(tmp_path), max_workers=4)
+        th = threading.Thread(target=d.start, kwargs={"timeout": 60},
+                              daemon=True)
+        th.start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and d.done_bytes < size // 4:
+            time.sleep(0.03)
+        assert d.done_bytes > 0
+        d.cancel()
+        th.join(20)
+        assert os.path.exists(d.filepath + ".netmeta.json")
+        os.remove(d.filepath)
+
+        d2 = Downloader(url, str(tmp_path), max_workers=4)
+        d2.start(timeout=60)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert d2.completed, d2.error
+    assert d2.resumed is False
+    assert _sha256_file(d2.filepath) == hashlib.sha256(data).hexdigest()
+
+
+def test_initial_count_uses_configured_connections():
+    d = Downloader("https://example.com/f.zip", ".", max_workers=8)
+    d.total_size = 20 * 1024 * 1024
+    d.supports_range = True
+    d._init_segments()
+    assert len(d._segs) == 8
+
+    small = Downloader("https://example.com/f.zip", ".", max_workers=8)
+    small.total_size = 3 * 1024 * 1024
+    small.supports_range = True
+    small._init_segments()
+    assert len(small._segs) == 3
+
+
+def _bare_downloader(url="https://example.com/f.zip", max_conn=8):
+    d = Downloader.__new__(Downloader)
+    d.url = url
+    d.orig_url = url
+    d.max_conn = max_conn
+    d.max_workers = max_conn
+    d._lock = threading.RLock()
+    d._mirror_lock = threading.Lock()
+    d._wake = threading.Event()
+    d._fallback = threading.Event()
+    d._cancel = threading.Event()
+    d._pause = threading.Event()
+    d._pause.set()
+    d._sources = [url]
+    d._source_bad = [False]
+    d._source_cool = [0.0]
+    d._source_speed = [1.0]
+    d._source_pick = [0]
+    d._source_rr = 0
+    d._segs = []
+    d._live = {}
+    d._threads = []
+    d._resps = {}
+    d._single_mode = False
+    d._mirror_pending = False
+    d._mirror_decided = False
+    d._mirror_started = 0.0
+    d._mirror_results = None
+    d.mirror_used = False
+    d.mirror_source = None
+    d.total_size = 0
+    return d
+
+
+def test_weighted_source_pick_favors_fast_mirror():
+    d = _bare_downloader()
+    d._sources = ["slow", "fast", "dead", "cool"]
+    d._source_bad = [False, False, True, False]
+    d._source_cool = [0.0, 0.0, 0.0, time.monotonic() + 30]
+    d._source_speed = [1.0, 100.0, 1000.0, 1000.0]
+    d._source_pick = [0, 0, 0, 0]
+    picks = [d._pick_source_locked() for _ in range(10)]
+    assert set(picks) <= {0, 1}
+    assert picks.count(1) > picks.count(0)
+
+
+def test_mirror_merge_only_when_primary_is_slow():
+    from core.mirror import Source
+
+    size = 10 * 1024 * 1024
+    source = Source("https://mirror.example/f.zip", True, size, 8 * 1024 * 1024)
+
+    slow = _bare_downloader()
+    slow.total_size = size
+    slow._mirror_pending = True
+    slow._mirror_started = time.monotonic() - 10
+    slow._mirror_results = [source]
+    slow._maybe_decide_mirrors(time.monotonic(), 100 * 1024)
+    assert "https://mirror.example/f.zip" in slow._sources
+    assert slow.mirror_used is True
+
+    fast = _bare_downloader()
+    fast.total_size = size
+    fast._mirror_pending = True
+    fast._mirror_started = time.monotonic() - 10
+    fast._mirror_results = [source]
+    fast._maybe_decide_mirrors(time.monotonic(), 5 * 1024 * 1024)
+    assert fast._sources == [fast.url]
+    assert fast.mirror_used is False
+
+
+def test_cancel_during_probe_returns_quickly():
+    d = _bare_downloader()
+    started = threading.Event()
+
+    def slow_head(cancel=None):
+        started.set()
+        d._cancel.wait(5)
+        raise downloader._Cancelled()
+
+    d._head_probe = slow_head
+    th = threading.Thread(target=d.start, daemon=True)
+    th.start()
+    assert started.wait(2)
+    t0 = time.monotonic()
+    d.cancel()
+    th.join(3)
+    assert not th.is_alive()
+    assert time.monotonic() - t0 < 1.5
+
+
+def test_configured_connection_count_is_used_from_start(tmp_path, net_env):
+    size = 16 * 1024 * 1024
+    data = random.Random(20261102).randbytes(size)
+    srv, state, url = _start_server(data, rate=RATE)
+    try:
+        d = Downloader(url, str(tmp_path), max_workers=8)
+        d.start(timeout=60)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert d.completed, d.error
+    assert state["peak"] >= 8, f"峰值并发只有 {state['peak']}"
+    assert _sha256_file(d.filepath) == hashlib.sha256(data).hexdigest()
+
+
+def test_effective_conn_limit_caps_new_workers():
+    d = _bare_downloader(max_conn=8)
+    d.total_size = 8 * 1024 * 1024
+    d.supports_range = True
+    d._init_segments()
+    d._conn_limit = 2
+    gate = threading.Event()
+    d._worker = lambda _idx: gate.wait(0.5)
+    d._spawn_pending()
+    try:
+        assert len(d._live) == 2
+    finally:
+        gate.set()
+        d._cancel.set()
+        d._wake.set()
+        for t in list(d._threads):
+            t.join(1)
+
+
+def test_stalled_download_lowers_effective_connections(tmp_path, net_env,
+                                                      monkeypatch):
+    """长时间 0 字节时应主动降并发重试，而不是一直挂着 8 条死连接。"""
+    monkeypatch.setattr(downloader, "STALL_BACKOFF", 0.05)
+    monkeypatch.setattr(downloader, "RECOVER_INTERVAL", 99.0)
+    monkeypatch.setattr(downloader, "IDLE_TIMEOUT", 30.0)
+
+    d = Downloader("https://example.com/f.zip", str(tmp_path), max_workers=8)
+    path = tmp_path / "f.zip"
+    path.write_bytes(b"")
+    d.filepath = str(path)
+    d.total_size = 8 * 1024 * 1024
+    d.supports_range = True
+    d.probed = True
+    d._resolve_sources = lambda: False
+    d._spawn_pending = lambda: None
+    d._live = {0: object()}       # 假装还有一条卡死的连接
+    th = threading.Thread(target=d.start, daemon=True)
+    th.start()
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and d.backoff_count < 2:
+            time.sleep(0.02)
+        assert d.backoff_count >= 2
+        assert d.conn_limit <= 4
+    finally:
+        d.cancel()
+        th.join(3)

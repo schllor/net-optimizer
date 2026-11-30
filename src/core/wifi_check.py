@@ -36,12 +36,9 @@ def parse_rate_mbps(text):
     return rates
 
 
-def parse_netsh_interfaces(text):
-    """解析 `netsh wlan show interfaces`（中英文标签兼容，纯函数）。"""
+def _parse_netsh_block(text):
+    """解析单个 WLAN 适配器块。"""
     info = {"connected": False}
-    if not text:
-        return info
-
     state = _search_label(text, ("状态", "State"))
     if state and state.lower() in ("connected", "已连接", "已关联", "associated"):
         info["connected"] = True
@@ -53,7 +50,6 @@ def parse_netsh_interfaces(text):
     signal = _search_label(text, ("信号", "Signal"), r"(\d+)\s*%")
     if signal:
         info["signal_strength"] = int(signal)
-        # 个别系统没有 State 行，但有信号值时同样视为已连接
         if state is None and info["signal_strength"] > 0:
             info["connected"] = True
 
@@ -70,7 +66,34 @@ def parse_netsh_interfaces(text):
     radio = _search_label(text, ("无线电类型", "Radio type"))
     if radio:
         info["radio_type"] = radio
+
+    auth = _search_label(text, ("身份验证", "Authentication"))
+    if auth:
+        info["auth"] = auth
     return info
+
+
+def parse_netsh_interfaces(text):
+    """解析 `netsh wlan show interfaces`（中英文标签兼容，纯函数）。
+
+    多块 WLAN 适配器时优先返回「已连接」的那一块：
+    物理网卡 + Wi-Fi Direct 虚拟适配器很常见，直接取第一块会把
+    虚拟适配器的「已断开连接」误当成整机未连接。
+    """
+    if not text:
+        return {"connected": False}
+    parts = re.split(
+        r"(?m)^\s*(?=名称\s*[:：]|Name\s*[:：])", text)
+    blocks = [part for part in parts if part.strip()]
+    parsed = [_parse_netsh_block(block) for block in blocks] or [
+        _parse_netsh_block(text)]
+    for info in parsed:
+        if info.get("connected"):
+            return info
+    for info in parsed:
+        if info.get("ssid"):
+            return info
+    return parsed[0]
 
 
 def parse_netsh_networks(text):
@@ -188,6 +211,15 @@ class WiFiChecker:
             infos = {"success": True, "connected": False, "_source": "native"}
             infos.update({k: v for k, v in native.items() if k != "no_interface"})
             if not infos.get("connected"):
+                # 原生接口偶发误报（多 WLAN 适配器 / 驱动状态不同步）：
+                # 再用 netsh 复核一次，确认已连接就采用 netsh 的结果。
+                fallback = self._get_wifi_netsh()
+                if fallback.get("connected"):
+                    merged = dict(infos)
+                    merged.update(fallback)
+                    merged["_source"] = "netsh"
+                    merged.pop("error", None)
+                    return merged
                 infos["error"] = "未连接到Wi-Fi网络：请连接Wi-Fi后重新检测"
             return infos
         return self._get_wifi_netsh()
