@@ -124,6 +124,7 @@ class SpeedTestWorker(TaskWorker):
     status = Signal(str)
     live = Signal(float)
     upline = Signal(float)
+    engine = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -153,11 +154,27 @@ class SpeedTestWorker(TaskWorker):
         try:
             server, _probes = select_server(
                 mode=mode, custom_text=custom,
-                status_callback=status_cb, cancel=self.tester._cancel)
+                status_callback=status_cb, cancel=self._cancel_event)
         except Exception:  # noqa: BLE001 - 选点失败仍可用内置节点测速
             server = None
         if self.is_cancelled():
             return None
+
+        # 能力层：auto 默认仍是内置；用户可在设置里切到 librespeed / ookla。
+        try:
+            from core.engines import create_speedtest
+            tester = create_speedtest()
+        except Exception:  # noqa: BLE001 - 引擎层异常回退内置
+            tester = None
+        if tester is None:
+            tester = SpeedTest()
+        self.tester = tester
+        info = getattr(tester, "engine_info", None)
+        if info is None or getattr(info, "id", "builtin") == "builtin":
+            self.engine.emit("引擎：内置（实时曲线）")
+        else:
+            self.engine.emit(f"引擎：{info.name}")
+
         if server is not None:
             self.tester.set_server(server)
         self.tester.config.update({
@@ -224,10 +241,15 @@ class DnsApplyWorker(TaskWorker):
 
 
 class DnsRestoreWorker(TaskWorker):
-    """恢复为自动获取 DNS（DHCP）"""
+    """恢复备份或显式恢复自动获取 DNS。"""
+
+    def __init__(self, backup=False, parent=None):
+        super().__init__(parent)
+        self.backup = backup
 
     def execute(self):
-        return DNSOptimizer().restore_dhcp()
+        optimizer = DNSOptimizer()
+        return optimizer.restore_backup() if self.backup else optimizer.restore_dhcp()
 
 
 class WifiCheckWorker(TaskWorker):
@@ -285,6 +307,39 @@ class DownloadWorker(TaskWorker):
     def cancel(self):
         super().cancel()
         self.d.cancel()
+
+
+class EngineInstallWorker(TaskWorker):
+    """按清单下载并安装外部引擎；逐个安装，失败不影响其余。"""
+
+    progress = Signal(int, str)
+
+    def __init__(self, engine_ids, parent=None):
+        super().__init__(parent)
+        self.engine_ids = list(engine_ids or ())
+
+    def execute(self):
+        from core.engines import install_engine
+
+        installed, failed = [], []
+        total = max(1, len(self.engine_ids))
+        for index, engine_id in enumerate(self.engine_ids):
+            if self.is_cancelled():
+                break
+
+            def progress_cb(percent, engine_id=engine_id, index=index):
+                value = max(0, min(100, int(percent)))
+                overall = int((index * 100 + value) / total)
+                self.progress.emit(overall, f"正在安装 {engine_id}… {value}%")
+
+            try:
+                install_engine(
+                    engine_id, progress_cb=progress_cb,
+                    cancel=self._cancel_event)
+                installed.append(engine_id)
+            except Exception as exc:  # noqa: BLE001 - 汇总给设置页展示
+                failed.append((engine_id, str(exc) or type(exc).__name__))
+        return {"installed": installed, "failed": failed}
 
 
 class NetSnapshotWorker(TaskWorker):

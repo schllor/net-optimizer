@@ -3,6 +3,7 @@
 import time
 
 import pytest
+from PySide6.QtWidgets import QApplication
 
 from ui.workers import TaskWorker
 from tests.conftest import wait_until
@@ -77,6 +78,33 @@ def test_window_close_stops_running_worker_within_two_seconds(window):
     window.close()
     elapsed = time.monotonic() - started
 
-    assert elapsed < 2.5
+    assert elapsed < 0.5
+    assert wait_until(QApplication.instance(), lambda: not window._shutdown_pending())
+    assert wait_until(QApplication.instance(), lambda: not window._workers)
     assert not worker.isRunning()
     assert window._workers == []
+
+
+def test_close_waits_for_uncancellable_task_without_blocking_ui(window, app):
+    import threading
+
+    gate = threading.Event()
+
+    class DelayedWorker(TaskWorker):
+        def execute(self):
+            gate.wait(5)
+
+    worker = DelayedWorker()
+    window.show()
+    window._start_worker(worker)
+    assert wait_until(app, worker.isRunning)
+    try:
+        started = time.monotonic()
+        assert window.close() is False
+        assert time.monotonic() - started < 0.5
+        assert window.isVisible()
+        assert worker.isRunning()
+    finally:
+        gate.set()
+        assert wait_until(app, lambda: not window.isVisible())
+        worker.wait(2000)

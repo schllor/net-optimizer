@@ -78,7 +78,8 @@ def test_set_dns_backs_up_and_applies(monkeypatch):
     monkeypatch.setattr(opt, "is_windows", True)
     monkeypatch.setattr(dns_mod, "require_admin", lambda action="": (True, ""))
     monkeypatch.setattr(opt, "_active_interfaces", lambda: ["以太网", "WLAN"])
-    backup = {"adapters": [{"name": "以太网", "dns": ["9.9.9.9"]}]}
+    backup = {"adapters": [{"name": "以太网", "dns": ["9.9.9.9"], "mode": "static"},
+                           {"name": "WLAN", "dns": [], "mode": "dhcp"}]}
     monkeypatch.setattr(opt, "_backup_current", lambda interfaces: backup)
     applied = []
 
@@ -101,7 +102,7 @@ def test_set_dns_rolls_back_on_total_failure(monkeypatch):
     monkeypatch.setattr(opt, "is_windows", True)
     monkeypatch.setattr(dns_mod, "require_admin", lambda action="": (True, ""))
     monkeypatch.setattr(opt, "_active_interfaces", lambda: ["以太网"])
-    backup = {"adapters": [{"name": "以太网", "dns": ["9.9.9.9"]}]}
+    backup = {"adapters": [{"name": "以太网", "dns": ["9.9.9.9"], "mode": "static"}]}
     monkeypatch.setattr(opt, "_backup_current", lambda interfaces: backup)
     monkeypatch.setattr(opt, "_apply_dns", lambda alias, servers: False)
     rolled = []
@@ -123,6 +124,107 @@ def test_restore_dhcp(monkeypatch):
     ok, message = opt.restore_dhcp()
     assert ok is True
     assert "自动获取" in message
+
+
+def test_partial_apply_failure_rolls_back_every_interface(monkeypatch):
+    opt = DNSOptimizer()
+    opt.is_windows = True
+    monkeypatch.setattr(dns_mod, "require_admin", lambda action: (True, ""))
+    monkeypatch.setattr(opt, "_active_interfaces", lambda: ["LAN", "WIFI"])
+    backup = {"adapters": [{"name": "LAN", "mode": "dhcp", "dns": []},
+                           {"name": "WIFI", "mode": "static", "dns": ["9.9.9.9"]}]}
+    monkeypatch.setattr(opt, "_backup_current", lambda names: backup)
+    calls = []
+
+    def apply(alias, servers):
+        calls.append((alias, servers))
+        return servers == ["9.9.9.9"] or alias == "LAN"
+
+    monkeypatch.setattr(opt, "_apply_dns", apply)
+    monkeypatch.setattr(opt, "_apply_dhcp", lambda name: calls.append((name, "dhcp")) or True)
+    ok, message = opt.set_dns("1.1.1.1")
+    assert not ok
+    assert "已恢复" in message
+    assert ("LAN", "dhcp") in calls
+    assert ("WIFI", ["9.9.9.9"]) in calls
+
+
+def test_rollback_reports_each_failure_and_leaves_unrelated_adapters(monkeypatch):
+    opt = DNSOptimizer()
+    backup = {"adapters": [{"name": name, "mode": "dhcp", "dns": []}
+                           for name in ["LAN", "WIFI", "VPN"]]}
+    calls = []
+    monkeypatch.setattr(opt, "_apply_dhcp", lambda name: calls.append(name) or name == "LAN")
+    assert opt._rollback(backup, ["LAN", "WIFI"]) is False
+    assert calls == ["LAN", "WIFI"]
+
+
+def test_rollback_exception_does_not_skip_other_interfaces(monkeypatch):
+    opt = DNSOptimizer()
+    backup = {"adapters": [{"name": name, "mode": "dhcp", "dns": []}
+                           for name in ["LAN", "WIFI"]]}
+    calls = []
+
+    def restore(name):
+        calls.append(name)
+        if name == "LAN":
+            raise OSError("adapter unavailable")
+        return True
+
+    monkeypatch.setattr(opt, "_apply_dhcp", restore)
+    assert not opt._rollback(backup, ["LAN", "WIFI"])
+    assert calls == ["LAN", "WIFI"]
+
+
+def test_incomplete_backup_prevents_dns_writes(monkeypatch):
+    opt = DNSOptimizer()
+    opt.is_windows = True
+    monkeypatch.setattr(dns_mod, "require_admin", lambda action: (True, ""))
+    monkeypatch.setattr(opt, "_active_interfaces", lambda: ["LAN"])
+    monkeypatch.setattr(opt, "_backup_current", lambda names: None)
+    calls = []
+    monkeypatch.setattr(opt, "_apply_dns", lambda *args: calls.append(args))
+    assert opt.set_dns("1.1.1.1")[0] is False
+    assert calls == []
+
+
+def test_backup_roundtrip_preserves_static_and_dhcp(tmp_path, monkeypatch):
+    import json
+    opt = DNSOptimizer()
+    opt.is_windows = True
+    rows = [{"name": "LAN", "mode": "dhcp", "dns": []},
+            {"name": "WIFI", "mode": "static", "dns": ["9.9.9.9", "8.8.8.8"]}]
+    monkeypatch.setattr(opt, "_read_dns_configuration", lambda names: rows)
+    monkeypatch.setattr(opt, "backup_path", lambda: str(tmp_path / "backup.json"))
+    monkeypatch.setattr(dns_mod, "require_admin", lambda action: (True, ""))
+    assert opt._backup_current(["LAN", "WIFI"])
+    assert json.loads((tmp_path / "backup.json").read_text())["adapters"] == rows
+    calls = []
+    monkeypatch.setattr(opt, "_apply_dhcp", lambda name: calls.append((name, "dhcp")) or True)
+    monkeypatch.setattr(opt, "_apply_dns", lambda name, ips: calls.append((name, ips)) or True)
+    assert opt.restore_backup()[0]
+    assert calls == [("LAN", "dhcp"), ("WIFI", ["9.9.9.9", "8.8.8.8"])]
+
+
+def test_backup_disk_failure_aborts(tmp_path, monkeypatch):
+    opt = DNSOptimizer()
+    monkeypatch.setattr(opt, "_read_dns_configuration", lambda names:
+                        [{"name": "LAN", "mode": "dhcp", "dns": []}])
+    monkeypatch.setattr(opt, "backup_path", lambda: str(tmp_path / "backup.json"))
+    monkeypatch.setattr(dns_mod.os, "replace", lambda *args: (_ for _ in ()).throw(OSError("disk full")))
+    assert opt._backup_current(["LAN"]) is None
+    assert not (tmp_path / "backup.json").exists()
+
+
+def test_restore_dhcp_reports_partial_failure(monkeypatch):
+    opt = DNSOptimizer()
+    opt.is_windows = True
+    monkeypatch.setattr(dns_mod, "require_admin", lambda action: (True, ""))
+    monkeypatch.setattr(opt, "_active_interfaces", lambda: ["LAN", "WIFI"])
+    monkeypatch.setattr(opt, "_apply_dhcp", lambda name: name == "LAN")
+    ok, message = opt.restore_dhcp()
+    assert not ok
+    assert "1/2" in message
 
 
 def test_verify_doh_uses_wire_format_post(monkeypatch):

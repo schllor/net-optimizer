@@ -10,11 +10,12 @@ from PySide6.QtWidgets import (
 )
 
 import core.theme as theme
-from core.downloader import Downloader, validate_url
+from core.downloader import validate_url
+from core.engines import create_chart, create_downloader as Downloader
 from core.paths import get_data_dir
 from ui import icons
 from ui.kit import (
-    AreaChart, Bar, Card, LaneChart, Pill, ProgressRing, Switch, ghost_button,
+    Bar, Card, LaneChart, Pill, ProgressRing, Switch, ghost_button,
     hbox, hline, ic, lbl, mono, page_head, primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
@@ -139,6 +140,8 @@ class DownloaderPageMixin:
         self.dl_status = lbl("未开始下载", 11, theme.TEXT_MAIN, 600)
         self.dl_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         head.addWidget(self.dl_status, 1)
+        self.dl_engine_pill = Pill("引擎：内置", "dim", None, small=True)
+        head.addWidget(self.dl_engine_pill)
         self.dl_speed_pill = Pill("-- MB/s", "dim", None, small=True)
         head.addWidget(self.dl_speed_pill)
         progress_card.body.addLayout(head)
@@ -279,7 +282,7 @@ class DownloaderPageMixin:
         speed_head.addStretch()
         speed_head.addWidget(lbl("30 S", 9, theme.TEXT_3, 400, True, 0.8))
         speed.body.addLayout(speed_head)
-        self.dl_chart = AreaChart([])
+        self.dl_chart = create_chart([])
         speed.body.addWidget(self.dl_chart, 1)
         chart_foot = hbox(8, (0, 6, 0, 0))
         self.dl_chart_speed = mono("-- MB/s", 9, theme.TEXT_3)
@@ -381,7 +384,7 @@ class DownloaderPageMixin:
             "QComboBox QAbstractItemView {"
             f" background-color: {theme.BG_CARD}; color: {theme.TEXT_MAIN};"
             f" border: 1px solid {theme.LINE};"
-            " selection-background-color: #17171a;"
+            f" selection-background-color: {theme.SELECTION};"
             f" font-family: Consolas; font-size: {theme.text_size(9)}px; }}")
         select.currentTextChanged.connect(self._dl_conn_changed)
         self.dl_conn_select = select
@@ -460,17 +463,8 @@ class DownloaderPageMixin:
     def _default_dir(self):
         configured = (self.settings.get("download_dir", "") or "").strip()
         if configured:
-            try:
-                os.makedirs(configured, exist_ok=True)
-                return configured
-            except OSError:
-                pass
-        d = os.path.join(get_data_dir(), "downloads")
-        try:
-            os.makedirs(d, exist_ok=True)
-        except Exception:
-            pass
-        return d
+            return configured
+        return os.path.join(get_data_dir(), "downloads")
 
     def _open_download_dir(self):
         """用资源管理器打开当前文件所在目录（没开始下载时打开默认保存目录）"""
@@ -610,6 +604,26 @@ class DownloaderPageMixin:
         except Exception:
             pass
 
+    def _update_dl_engine_badge(self):
+        """显示当前下载由哪个引擎提供；探测失败回退时明确标注。"""
+        pill = getattr(self, "dl_engine_pill", None)
+        if pill is None:
+            return
+        downloader = getattr(self, "_dl", None)
+        if downloader is None:
+            text, tone = "引擎：内置", "dim"
+        elif getattr(downloader, "_delegate", None) is not None:
+            text, tone = "引擎：内置（已回退）", "warn"
+        else:
+            info = getattr(downloader, "engine_info", None)
+            if info is not None and getattr(info, "id", "") != "builtin":
+                text, tone = f"引擎：{info.name}", "ok"
+            else:
+                text, tone = "引擎：内置", "dim"
+        if pill.text() != text:
+            pill.setText(text)
+            pill.set_tone(tone)
+
     def _start_download(self):
         if self._dl_worker is not None and self._dl_worker.isRunning():
             self._set_status("当前已有下载任务进行中", "warn")
@@ -625,23 +639,12 @@ class DownloaderPageMixin:
             f" color: {theme.TEXT_2}; padding: 0; }}"
             f"QLineEdit:focus {{ color: {theme.TEXT_MAIN}; }}")
         save_dir = self._dl_save_dir()
-        try:
-            os.makedirs(save_dir, exist_ok=True)
-        except Exception as e:
-            self.dl_status.setText(f"无法创建保存文件夹：{e}")
-            self.dl_status.setStyleSheet(
-                f"color: {theme.ERROR}; background: transparent;")
-            self._set_status(f"无法创建保存文件夹：{e}", "error", 6000)
-            return
-        if not os.path.isdir(save_dir):
-            self._set_status(f"保存位置不是文件夹：{save_dir}", "error", 6000)
-            return
-
         conns = self._dl_conns()
         mirror = bool(getattr(self, "dl_mirror_switch", None)
                       and self.dl_mirror_switch.isChecked())
         self._dl = Downloader(
             url, save_dir, max_workers=conns, mirror=mirror)
+        self._update_dl_engine_badge()
         self._dl_worker = DownloadWorker(self._dl, self)
         self._dl_worker.done.connect(self._on_dl_worker_done)
         finished_signal = getattr(self._dl_worker, "finished", None)
@@ -737,16 +740,13 @@ class DownloaderPageMixin:
         configured = (self.settings.get("download_dir", "") or "").strip()
         if not configured:
             return self._default_dir()
-        try:
-            os.makedirs(configured, exist_ok=True)
-            return configured
-        except OSError:
-            return self._default_dir()
+        return configured
 
     def _tick_download(self):
         d = self._dl
         if d is None:
             return
+        self._update_dl_engine_badge()
         now = time.time()
         done = d.done_bytes
         total = d.total_size
@@ -957,10 +957,11 @@ class DownloaderPageMixin:
             self._notify(message, "error", 5000)
             self._notify_desktop("下载失败", message, "error")
         elif d.is_cancelled():
-            resumable = not getattr(d, "_single_mode", False)
+            validator = getattr(d, "_validator", lambda: None)()
+            resumable = not getattr(d, "_single_mode", False) and bool(validator)
             message = ("下载已取消（进度已保留，可用同一链接续传）"
                        if resumable else
-                       "下载已取消（该服务器不支持断点续传，将从头开始）")
+                       "下载已取消（无法安全校验续传，下次将从头开始）")
             self.dl_status.setText(message)
             self.dl_status.setStyleSheet(
                 f"color: {theme.TEXT_2}; background: transparent;")

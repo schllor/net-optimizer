@@ -98,6 +98,13 @@ def main():
     _setup_icon(app)
     _install_excepthook()
 
+    # 只注册引擎，不探测、不启动外部进程；保持启动时间不变。
+    try:
+        from core.engines import bootstrap
+        bootstrap()
+    except Exception:  # noqa: BLE001 - 引擎层失败不能阻止程序启动
+        pass
+
     window = MainWindow()
     app._main_window = window
     window.show()

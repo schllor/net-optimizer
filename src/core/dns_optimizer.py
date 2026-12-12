@@ -71,6 +71,15 @@ class DNSOptimizer:
         """请求停止正在进行的测试（已发出的查询会自行超时退出）。"""
         self._cancel.set()
 
+    @staticmethod
+    def _dns_engine():
+        """返回外部 DNS 引擎；内置或引擎层不可用时返回 None。"""
+        try:
+            from .engines import dns_provider
+            return dns_provider()
+        except Exception:  # noqa: BLE001 - 引擎层异常不能影响 DNS 主流程
+            return None
+
     # ---------------- 当前系统 DNS ----------------
     def get_current_dns(self):
         """获取当前系统使用的DNS（原生 API 优先，ipconfig 兜底）。"""
@@ -182,6 +191,14 @@ class DNSOptimizer:
         cancel = cancel or self._cancel
         rounds = max(1, int(rounds or self.ROUNDS))
         hot_domain = hot_domain or self.HOT_DOMAINS[0]
+        provider = self._dns_engine()
+        if provider is not None:
+            try:
+                return provider.query_stats(
+                    server, rounds=rounds, hot_domain=hot_domain,
+                    cancel=cancel)
+            except Exception:  # noqa: BLE001 - 外部引擎失败回退手写实现
+                pass
         hot, cold = [], []
         sent = 0
         for _ in range(rounds):
@@ -300,6 +317,13 @@ class DNSOptimizer:
     # ---------------- DoH 校验（RFC 8484，仅标记） ----------------
     def verify_doh(self, url, domain="www.baidu.com", timeout=2.5):
         """按 RFC 8484 用 POST + wire-format 查询 DoH 端点。"""
+        provider = self._dns_engine()
+        if provider is not None:
+            try:
+                return provider.verify_doh(
+                    url, domain=domain, timeout=timeout)
+            except Exception:  # noqa: BLE001 - 外部引擎失败回退手写实现
+                pass
         import http.client
         import urllib.parse
 
@@ -407,31 +431,88 @@ class DNSOptimizer:
         return os.path.join(get_cache_dir(), "dns_backup.json")
 
     def _backup_current(self, interfaces):
-        """把当前各接口 DNS 写入缓存文件（失败也不阻断设置流程）。"""
+        """只有逐接口获取方式和地址完整、备份落盘成功后才允许修改。"""
         try:
-            from .winapi_net import get_dns_by_adapter
-            adapters = get_dns_by_adapter() or []
-        except Exception:
-            adapters = []
+            adapters = self._read_dns_configuration(interfaces)
+        except (OSError, ValueError, ImportError) as exc:
+            self._backup_error = str(exc)
+            return None
         payload = {
+            "v": 2,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "interfaces": interfaces,
             "adapters": adapters,
-            "dns": self.get_current_dns(),
         }
         path = self.backup_path()
-        tmp = f"{path}.{os.getpid()}.tmp"
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, path)
-        except OSError:
+        except OSError as exc:
+            self._backup_error = str(exc)
             try:
                 if os.path.exists(tmp):
                     os.remove(tmp)
             except OSError:
                 pass
+            return None
         return payload
+
+    def _read_dns_configuration(self, interfaces):
+        """读取 IPv4 NameServer；空值表示由 DHCP 下发，不把动态地址存成静态。"""
+        import winreg
+        command = ("Get-NetAdapter -IncludeHidden -ErrorAction Stop | "
+                   "Select-Object Name,InterfaceGuid | ConvertTo-Json -Compress")
+        result = run_cmd_ex(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            timeout=12)
+        if not result.ok:
+            raise OSError("无法读取网卡标识，未修改 DNS")
+        rows = json.loads(result.stdout.lstrip("\ufeff"))
+        rows = [rows] if isinstance(rows, dict) else rows
+        by_name = {row["Name"]: row["InterfaceGuid"] for row in (rows or [])}
+        configs = []
+        for name in interfaces:
+            guid = str(by_name.get(name) or "").strip("{}")
+            if not guid:
+                raise ValueError(f"无法备份网卡：{name}")
+            path = (r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+                    + "\\{" + guid + "}")
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                try:
+                    value = winreg.QueryValueEx(key, "NameServer")[0]
+                except FileNotFoundError:
+                    value = ""
+            servers = [ip for ip in re.split(r"[,;\s]+", str(value).strip()) if ip]
+            configs.append({"name": name, "guid": guid,
+                            "mode": "static" if servers else "dhcp", "dns": servers})
+        if not self._valid_backup({"adapters": configs}, interfaces):
+            raise ValueError("DNS 配置备份不完整，未修改系统设置")
+        return configs
+
+    @staticmethod
+    def _valid_backup(backup, interfaces):
+        import ipaddress
+        if not isinstance(backup, dict) or not isinstance(backup.get("adapters"), list):
+            return False
+        rows = {row.get("name"): row for row in backup["adapters"] if isinstance(row, dict)}
+        for alias in interfaces:
+            row = rows.get(alias, {})
+            servers = row.get("dns")
+            if row.get("mode") not in ("dhcp", "static") or not isinstance(servers, list):
+                return False
+            if row["mode"] == "static" and not servers:
+                return False
+            try:
+                for ip in servers:
+                    ipaddress.IPv4Address(ip)
+            except (ValueError, TypeError):
+                return False
+        return bool(interfaces)
 
     @staticmethod
     def build_dns_commands(alias, primary, secondary=""):
@@ -452,16 +533,20 @@ class DNSOptimizer:
     def _powershell_set(alias, servers):
         safe = alias.replace("'", "''")
         joined = ",".join(f"'{s}'" for s in servers)
-        return (f"Set-DnsClientServerAddress -InterfaceAlias '{safe}' "
-                f"-ServerAddresses @({joined})")
+        return (f"Get-DnsClientServerAddress -InterfaceAlias '{safe}' -AddressFamily IPv4 "
+                f"-ErrorAction Stop | Set-DnsClientServerAddress -ServerAddresses @({joined}) "
+                "-ErrorAction Stop")
 
     def _apply_dns(self, alias, servers):
         """把一个接口设为指定 DNS 列表；失败时尝试 PowerShell 兜底。"""
         servers = [s for s in servers if s]
         if not servers:
             return self._apply_dhcp(alias)
-        commands = self.build_dns_commands(
-            alias, servers[0], servers[1] if len(servers) > 1 else "")
+        commands = self.build_dns_commands(alias, servers[0])
+        commands.extend([
+            "netsh", "interface", "ipv4", "add", "dnsservers",
+            f'name="{alias}"', server, f"index={index}",
+        ] for index, server in enumerate(servers[1:], 2))
         for cmd in commands:
             if not run_cmd_ex(cmd, timeout=8).ok:
                 break
@@ -482,7 +567,8 @@ class DNSOptimizer:
         safe = alias.replace("'", "''")
         res = run_cmd_ex(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-             f"Set-DnsClientServerAddress -InterfaceAlias '{safe}' -ResetServerAddresses"],
+             f"Get-DnsClientServerAddress -InterfaceAlias '{safe}' -AddressFamily IPv4 "
+             "-ErrorAction Stop | Set-DnsClientServerAddress -ResetServerAddresses -ErrorAction Stop"],
             timeout=12)
         return res.ok
 
@@ -490,6 +576,13 @@ class DNSOptimizer:
         """设置系统DNS（需要管理员权限；失败自动回滚到备份）。"""
         if not self.is_windows:
             return False, "非Windows系统暂不支持自动设置DNS"
+        import ipaddress
+        try:
+            ipaddress.IPv4Address(primary_dns)
+            if secondary_dns:
+                ipaddress.IPv4Address(secondary_dns)
+        except (ValueError, TypeError):
+            return False, "请输入有效的 IPv4 DNS 地址"
 
         allowed, message = require_admin("修改 DNS ")
         if not allowed:
@@ -500,35 +593,60 @@ class DNSOptimizer:
             return False, "未找到活动的网络接口"
 
         backup = self._backup_current(interfaces)
+        if not self._valid_backup(backup, interfaces):
+            return False, "无法完整备份原 DNS，未修改系统设置"
         applied, failed = [], []
         for alias in interfaces:
             servers = [primary_dns] + ([secondary_dns] if secondary_dns else [])
-            if self._apply_dns(alias, servers):
+            try:
+                success = self._apply_dns(alias, servers)
+            except Exception:
+                success = False
+            if success:
                 applied.append(alias)
             else:
                 failed.append(alias)
 
-        if applied:
-            if failed:
-                return True, (f"DNS已应用到 {len(applied)} 个接口，"
-                              f"{len(failed)} 个失败（可能被安全软件拦截）")
+        if not failed:
             return True, f"DNS设置成功（已应用到 {len(applied)} 个网络接口）"
-
-        self._rollback(backup, interfaces)
-        return False, "DNS设置失败（可能未以管理员身份运行，或 DNS 配置被策略锁定）"
+        restored = self._rollback(backup, interfaces)
+        if restored:
+            return False, "DNS设置失败，已恢复所有网卡的原配置"
+        return False, "DNS设置失败，部分原配置恢复失败；请重试「恢复修改前」"
 
     def _rollback(self, backup, interfaces):
-        """把接口恢复到修改前的 DNS；没有备份时退回自动获取。"""
+        """逐接口恢复；缺少有效备份时绝不猜测或擅自切换 DHCP。"""
+        if not self._valid_backup(backup, interfaces):
+            return False
         rows = (backup or {}).get("adapters") or []
-        restored = False
+        restored = []
         for row in rows:
             name = row.get("name")
-            if name:
-                restored = self._apply_dns(name, row.get("dns") or []) or restored
-        if restored:
-            return
-        for alias in interfaces:
-            self._apply_dhcp(alias)
+            if name in interfaces:
+                try:
+                    restored.append(self._apply_dhcp(name) if row["mode"] == "dhcp"
+                                    else self._apply_dns(name, row["dns"]))
+                except Exception:
+                    restored.append(False)
+        return len(restored) == len(interfaces) and all(restored)
+
+    def restore_backup(self):
+        if not self.is_windows:
+            return False, "仅支持 Windows 恢复 DNS"
+        allowed, message = require_admin("恢复 DNS ")
+        if not allowed:
+            return False, message
+        try:
+            with open(self.backup_path(), encoding="utf-8") as f:
+                backup = json.load(f)
+            interfaces = backup.get("interfaces", [])
+            if not self._valid_backup(backup, interfaces):
+                return False, "备份不完整，无法恢复修改前的 DNS"
+        except (OSError, ValueError, AttributeError):
+            return False, "没有可用的 DNS 备份"
+        if self._rollback(backup, interfaces):
+            return True, "已恢复修改前的 DNS（保留原自动或手动获取方式）"
+        return False, "部分网卡恢复失败，请检查网卡是否存在并重试"
 
     def restore_dhcp(self, interfaces=None):
         """恢复为自动获取 DNS（DHCP）。"""
@@ -541,6 +659,8 @@ class DNSOptimizer:
         if not interfaces:
             return False, "未找到活动的网络接口"
         restored = [alias for alias in interfaces if self._apply_dhcp(alias)]
-        if restored:
+        if len(restored) == len(interfaces):
             return True, f"已恢复为自动获取DNS（{len(restored)} 个接口）"
+        if restored:
+            return False, f"仅 {len(restored)}/{len(interfaces)} 个接口恢复成功，请重试"
         return False, "恢复失败，请检查管理员权限或手动在系统设置中修改"

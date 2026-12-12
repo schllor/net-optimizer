@@ -6,16 +6,31 @@ _ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 _SRC = os.path.join(_ROOT, "src")
 _ICON = os.path.join(_SRC, "assets", "icons", "app.ico")
 
+# 默认不打包 numpy/pyqtgraph（约 +25MB）；完整图表构建用 NETHELPER_CHARTS=1。
+_INCLUDE_CHARTS = os.environ.get("NETHELPER_CHARTS", "0") == "1"
+_CHART_EXCLUDES = [] if _INCLUDE_CHARTS else ["pyqtgraph", "numpy"]
+_CHART_IMPORTS = (["pyqtgraph", "numpy", "ui.charts.pg"]
+                  if _INCLUDE_CHARTS else [])
+
 
 a = Analysis(
     [os.path.join(_SRC, 'main.py')],
     pathex=[_SRC],
     binaries=[],
-    datas=[(os.path.join(_SRC, 'assets'), 'assets')],
+    datas=[
+        (os.path.join(_SRC, 'assets'), 'assets'),
+        (os.path.join(_ROOT, 'packaging', 'engines.json'), '.'),
+        (os.path.join(_ROOT, 'packaging', 'third_party_licenses'),
+         'third_party_licenses'),
+    ],
     hiddenimports=[
         'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets',
         'PySide6.QtSvg',       # icons.py 的 QSvgRenderer
         'PySide6.QtNetwork',  # 下载器/测速/公网 IP 查询；之前误放入 excludes
+        # DNS 引擎：dns 在函数内延迟导入，PyInstaller 需要显式声明
+        'dns', 'dns.message', 'dns.query', 'dns.rdatatype', 'dns.rdataclass',
+        'dns.rcode', 'dns.exception', 'dns.name', 'dns.edns',
+        *_CHART_IMPORTS,
     ],
     hookspath=[],
     hooksconfig={},
@@ -42,6 +57,9 @@ a = Analysis(
         'distutils', 'setuptools', 'pip', 'wheel', 'pdb', 'cProfile',
         'pstats', 'turtle', 'turtledemo', 'ensurepip', 'venv', 'xmlrpc',
         'multiprocessing',
+        # 图像处理库：程序只用 Qt 渲染图标，Pillow 是被 pyqtgraph 间接带入的
+        'PIL', 'Pillow',
+        *_CHART_EXCLUDES,
     ],
     noarchive=False,
     optimize=0,

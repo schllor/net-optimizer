@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -105,6 +106,16 @@ def test_upload_counts_bytes_without_waiting_for_each_response(speed_server):
     assert result["connections"] >= 1
 
 
+@pytest.mark.parametrize("phase", ["download", "upload"])
+def test_concurrent_streams_obey_budget(speed_server, monkeypatch, phase):
+    tester = _tester(speed_server)
+    budget = 512 * 1024 + 37
+    monkeypatch.setattr(tester, "_phase_budget", lambda _phase: budget)
+    result = getattr(tester, phase + "_speed_test")(duration=1.0)
+    assert result["success"], result
+    assert result["traffic_bytes"] == budget
+
+
 def test_upload_downgrades_when_server_rejects_large_post(monkeypatch):
     monkeypatch.setattr(_Handler, "max_post", 512 * 1024)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -139,7 +150,7 @@ def test_smart_deadline_respects_bounds_and_budget():
         def recent_mbps(self):
             return self.rate
 
-    start = 1000.0
+    start = time.monotonic() - 2.0
     budget = 200 * 1024 * 1024
     # 100 Mbps → 理论 16.8s，被上限 12s 截断
     deadline = tester._smart_deadline(start, start + 12, budget, Meter(100), False)

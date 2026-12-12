@@ -7,7 +7,7 @@
      慢连接不会拖死整单；下载速度还有提升空间时逐步增加并发（4 → 设置上限，默认 8）。
   3. 每条连接独立 Range 请求、seek 写入同一文件的互不重叠区间；取消时主动关闭连接。
   4. 慢连接（6 秒不足 8KB）或卡死（8 秒无进展）会被掐断，剩余区间换源/重连续传。
-  5. 断点续传按区间保存（v2），换线程数、换镜像后仍能正确续传。
+  5. 断点续传按区间与远端版本保存（v3），未完成内容使用 .part 临时文件。
   6. 只允许 http/https，拒绝内网地址/回环，文件名做清洗，规避 SSRF 与路径注入。
 
 本模块纯标准库实现，不引入额外网络依赖，可在 QThread 中独立运行。
@@ -47,7 +47,6 @@ MAX_SEGMENT_FAILS = 3           # 同一段连续失败次数上限
 MIRROR_WARMUP = 3.0             # 先观察原站，再决定是否启用镜像
 MIRROR_TRIGGER_SPEED = 512 * 1024    # 低于该吞吐才启用镜像
 MIRROR_FAST_SPEED = 2 * 1024 * 1024  # 原站已够快时忽略镜像探测结果
-CANCEL_JOIN_BUDGET = 1.2        # 取消后等待工作线程退出的总预算
 STALL_BACKOFF = 5.0             # 完全无进展多久后降低并发重试
 RECOVER_INTERVAL = 8.0          # 稳定有进展多久后尝试恢复一条连接
 
@@ -203,7 +202,11 @@ class Downloader:
         self.mirror_source = None      # 实际选中的镜像地址（供 UI 展示）
         self.filename = "download.bin"
         self.filepath = ""
+        self.final_path = ""
         self.state_path = ""
+        self.etag = ""
+        self.last_modified = ""
+        self._stream_done = False
 
         self.total_size = 0          # 总字节
         self.supports_range = False  # 是否支持分段
@@ -343,26 +346,41 @@ class Downloader:
             length = total
         supports = (accept == "bytes" or ranged or total > 0)
         name = guess_filename(self.url, final_url)
-        return {"length": length, "supports_range": supports, "filename": name}
+        return {"length": length, "supports_range": supports, "filename": name,
+                "etag": resp.headers.get("ETag", ""),
+                "last_modified": resp.headers.get("Last-Modified", "")}
+
+    def _validator(self):
+        etag = getattr(self, "etag", "")
+        if etag and not etag.startswith("W/"):
+            return ["etag", etag]
+        modified = getattr(self, "last_modified", "")
+        return ["last_modified", modified] if modified else None
 
     def _apply_info(self, info):
-        """把探测结果落到文件名/路径，返回是否为同名文件续传。"""
+        """成品始终保留；只有属于同一链接的临时文件可以重新使用。"""
         self.total_size = max(0, int(info.get("length") or 0))
         self.supports_range = bool(info.get("supports_range")) and self.total_size > 0
         self.filename = sanitize_filename(
             info.get("filename") or guess_filename(self.url))
-        self.filepath = os.path.join(self.save_dir, self.filename)
-
-        appended = False
-        if os.path.exists(self.filepath):
-            base, ext = os.path.splitext(self.filename)
-            i = 2
-            while os.path.exists(self.filepath) and os.path.getsize(self.filepath) != self.total_size:
-                self.filename = f"{base}({i}){ext}"
-                self.filepath = os.path.join(self.save_dir, self.filename)
-                i += 1
-            appended = os.path.exists(self.filepath)
-        return appended
+        self.etag = info.get("etag") or ""
+        self.last_modified = info.get("last_modified") or ""
+        base, ext = os.path.splitext(self.filename)
+        i = 1
+        while True:
+            name = self.filename if i == 1 else f"{base}({i}){ext}"
+            final = os.path.join(self.save_dir, name)
+            part = final + ".part"
+            owned = False
+            try:
+                with open(part + ".netmeta.json", encoding="utf-8") as f:
+                    owned = json.load(f).get("url") == self.orig_url
+            except (OSError, ValueError, AttributeError):
+                pass
+            if not os.path.exists(final) and (not os.path.exists(part) or owned):
+                self.filename, self.final_path, self.filepath = name, final, part
+                return owned
+            i += 1
 
     def _reset_source_pool(self):
         self._sources = [self.url]
@@ -563,6 +581,9 @@ class Downloader:
         self._segs = segs
 
     def _recount_locked(self):
+        if self._single_mode:
+            self.done_bytes = sum(max(0, s.pos - s.start) for s in self._segs)
+            return
         self.done_bytes = sum(
             max(0, min(s.pos, s.end + 1) - s.start) for s in self._segs)
 
@@ -643,6 +664,7 @@ class Downloader:
             return self
         self._fallback.clear()
         self._single_mode = False
+        self._stream_done = False
         self._wake.clear()
         self._mirror_pending = False
         self._mirror_decided = False
@@ -660,11 +682,8 @@ class Downloader:
             return self
         if self._cancel.is_set():
             return self
+        os.makedirs(self.save_dir, exist_ok=True)
         self.state_path = self.filepath + ".netmeta.json"
-
-        if self.total_size <= 0 and self.supports_range:
-            self.completed = True
-            return self
 
         # 续传前提：目标文件已存在且大小与资源一致。文件被删除/截断后
         # 不能信任旧的 .netmeta.json，否则会把零填充文件当成下载完成。
@@ -673,15 +692,15 @@ class Downloader:
                              if os.path.exists(self.filepath) else -1)
         except OSError:
             existing_size = -1
-        can_resume = (self.total_size > 0
-                      and existing_size == self.total_size)
+        can_resume = (self.supports_range and self.total_size > 0
+                      and existing_size == self.total_size and self._load_resume())
 
         # 预创建目标文件；已存在的同尺寸文件不能截断，否则续传会丢数据
         with open(self.filepath, "r+b" if can_resume else "w+b") as f:
             if self.total_size > 0:
                 f.truncate(self.total_size)
 
-        if can_resume and self._load_resume():
+        if can_resume:
             self._recount_locked()
         else:
             if not can_resume:
@@ -710,7 +729,9 @@ class Downloader:
             with self._lock:
                 self._recount_locked()
                 done = self.done_bytes
-                complete = bool(self._segs) and all(s.pos > s.end for s in self._segs)
+                complete = (not self._live and bool(self._segs)
+                            and (self._stream_done if self._single_mode else
+                                 all(s.pos > s.end for s in self._segs)))
             if complete:
                 break
             if self._cancel.is_set():
@@ -805,27 +826,18 @@ class Downloader:
             self._wake.wait(0.2)
             self._wake.clear()
 
+        self._close_active()
+        self._join_workers()
         self._finish_check()
-        # 用户主动取消时立即落盘进度，下次「开始下载」可接着续传
         if self._cancel.is_set() and not self.completed:
-            self._close_active()
-            self._join_workers()
             self._save_state_quiet()
-        elif self.completed:
-            self._close_active()
-            self._join_workers()
         return self
 
     def _join_workers(self):
-        """取消/完成收尾：总预算内等待线程退出，避免 16 线程逐個 join 拖慢。"""
-        deadline = time.monotonic() + CANCEL_JOIN_BUDGET
+        """文件仍有写入者时不能发布成品或允许下一次续传。调用方在后台运行。"""
         for t in list(self._threads):
-            if not t.is_alive():
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            t.join(remaining)
+            if t.is_alive():
+                t.join()
 
     def _steal_idle_segments(self):
         """有空闲连接时切走最大活动分片的后半段（work stealing）。"""
@@ -864,7 +876,7 @@ class Downloader:
                 if self._live:
                     return
                 seg = self._segs[0] if self._segs else None
-                if seg is None or seg.pos > seg.end or seg.thread is not None:
+                if seg is None or self._stream_done or seg.thread is not None:
                     return
                 t = threading.Thread(target=self._worker, args=(0,), daemon=True,
                                      name="netdl-single")
@@ -916,7 +928,7 @@ class Downloader:
         import urllib.error
         seg = self._segs[idx]
         try:
-            with open(self.filepath, "r+b") as f:
+            with open(self.filepath, "r+b", buffering=0) as f:
                 if self._single_mode:
                     self._stream_body(f, seg, idx)
                 else:
@@ -1019,8 +1031,16 @@ class Downloader:
             "Accept-Encoding": "identity",
             "Range": f"bytes={start}-{end}",
         })
+        validator = self._validator()
+        if validator:
+            req.add_header("If-Range", validator[1])
         resp = open_url(req, REQUEST_TIMEOUT)
         try:
+            if validator:
+                header = "ETag" if validator[0] == "etag" else "Last-Modified"
+                if resp.headers.get(header) not in (None, validator[1]):
+                    self._abort_download("远端文件已更新，请重新开始下载")
+                    return
             if resp.status != 206:
                 raise _RangeNotSupported()
             cr_start, cr_total = _parse_content_range(
@@ -1055,7 +1075,8 @@ class Downloader:
                     raise _StreamClosed("连接提前结束")
                 n = min(len(chunk), cur_end - pos + 1)
                 f.seek(pos)
-                f.write(chunk[:n])
+                if f.write(chunk[:n]) != n:
+                    raise OSError("文件写入不完整")
                 pos += n
                 with self._lock:
                     seg.pos = pos
@@ -1111,6 +1132,7 @@ class Downloader:
                 seg.pos = 0
                 seg.last_t = time.monotonic()
             f.seek(0)
+            f.truncate(0)
             pos = 0
             window_t = time.monotonic()
             window_bytes = 0
@@ -1139,7 +1161,8 @@ class Downloader:
                         if not chunk:
                             break
                         f.seek(pos)
-                        f.write(chunk)
+                        if f.write(chunk) != len(chunk):
+                            raise OSError("文件写入不完整")
                         pos += len(chunk)
                         with self._lock:
                             seg.pos = pos
@@ -1160,11 +1183,15 @@ class Downloader:
                     except Exception:
                         pass
 
+                if self.is_paused() or self._cancel.is_set():
+                    return
                 if self.total_size <= 0 or pos >= self.total_size:
+                    f.truncate(pos)
                     with self._lock:
                         self.total_size = max(self.total_size, pos)
                         seg.end = self.total_size - 1
                         seg.pos = pos
+                        self._stream_done = True
                     return
                 raise _StreamClosed("连接提前结束")
             except (urllib.error.URLError, OSError, socket.timeout,
@@ -1203,16 +1230,17 @@ class Downloader:
             pass
 
     def _save_state(self):
-        if not self.state_path or self._single_mode:
+        if not self.state_path:
             return
         with self._lock:
             segs = [[s.start, s.end, s.pos] for s in self._segs]
         data = {
-            "v": 2,
+            "v": 3,
             "url": self.orig_url,
             "file": self.filepath,
             "total": self.total_size,
             "segs": segs,
+            "validator": self._validator(),
         }
         with self._state_lock:
             tmp = self.state_path + ".tmp"
@@ -1221,7 +1249,7 @@ class Downloader:
             os.replace(tmp, self.state_path)
 
     def _load_resume(self):
-        """读取 v2 续传状态；不匹配/损坏返回 False。"""
+        """只续传有相同远端版本凭据的 v3 状态；旧版安全地从头下载。"""
         # 目标文件缺失或大小不符时，旧状态不可信（防止零填充文件被当成完成）
         if not self.filepath or not os.path.exists(self.filepath):
             return False
@@ -1239,14 +1267,16 @@ class Downloader:
                 data = json.load(f)
         except Exception:
             return False
-        if not isinstance(data, dict) or data.get("v") != 2:
+        if not isinstance(data, dict) or data.get("v") != 3:
+            return False
+        if not self._validator() or data.get("validator") != self._validator():
             return False
         if data.get("url") != self.orig_url or data.get("file") != self.filepath:
             return False
-        if int(data.get("total", -1)) != self.total_size:
-            return False
         segs = []
         try:
+            if int(data.get("total", -1)) != self.total_size:
+                return False
             for item in data.get("segs", []):
                 s, e, p = (int(x) for x in item)
                 if s < 0 or e < s or e >= self.total_size:
@@ -1273,9 +1303,11 @@ class Downloader:
         """下载结束后统一判定完成状态，完成则清理续传标记"""
         with self._lock:
             self._recount_locked()
-        if self._cancel.is_set():
+        if self._cancel.is_set() or self.error or any(t.is_alive() for t in self._threads):
             return
-        if self.total_size > 0:
+        if self._single_mode:
+            self.completed = self._stream_done
+        elif self.total_size > 0:
             self.completed = (
                 bool(self._segs)
                 and all(s.pos > s.end for s in self._segs)
@@ -1283,6 +1315,28 @@ class Downloader:
         else:
             self.completed = self.done_bytes > 0
         if self.completed:
+            try:
+                final = getattr(self, "final_path", "")
+                if final:
+                    base, ext = os.path.splitext(final)
+                    target, i = final, 2
+                    while True:
+                        try:
+                            # Windows rename 拒绝覆盖；其他平台用排他硬链接发布。
+                            if os.name == "nt":
+                                os.rename(self.filepath, target)
+                            else:
+                                os.link(self.filepath, target)
+                                os.unlink(self.filepath)
+                            break
+                        except FileExistsError:
+                            target, i = f"{base}({i}){ext}", i + 1
+                    self.filepath = self.final_path = target
+                    self.filename = os.path.basename(target)
+            except OSError as exc:
+                self.completed = False
+                self.error = f"保存下载文件失败：{exc}"
+                return
             try:
                 if self.state_path and os.path.exists(self.state_path):
                     os.remove(self.state_path)
@@ -1314,13 +1368,22 @@ class Downloader:
     def cancel(self):
         self._cancel.set()
         self._pause.set()
-        self._close_active()
+        self._wake.set()
+        self._request_close_active()
+
+    def _request_close_active(self):
+        # HTTPResponse.close 可能等待正在阻塞的 read，不能在 GUI 线程里调用。
+        with self._lock:
+            active = bool(self._resps)
+        if active:
+            threading.Thread(target=self._close_active, daemon=True,
+                             name="netdl-close").start()
 
     def pause(self):
         # 先清暂停标志，再关闭活动响应：阻塞中的 read 会立即返回/抛错，
         # 工作线程退出后由监督线程在恢复时重新建连接续传。
         self._pause.clear()
-        self._close_active()
+        self._request_close_active()
         self._wake.set()
 
     def resume(self):

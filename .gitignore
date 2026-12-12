@@ -19,6 +19,7 @@ dist/
 dist_*/
 packaging/build/
 packaging/dist/
+packaging/release/
 __pycache__/
 *.py[cod]
 .pytest_cache/

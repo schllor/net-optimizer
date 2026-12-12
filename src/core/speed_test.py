@@ -83,6 +83,24 @@ def _clamp(value, low, high):
     return max(low, min(high, value))
 
 
+class _TrafficBudget:
+    """各连接在读写前预留额度，避免同时看到相同的剩余字节数。"""
+
+    def __init__(self, limit):
+        self.remaining = int(limit)
+        self._lock = threading.Lock()
+
+    def take(self, requested):
+        with self._lock:
+            amount = min(max(0, int(requested)), self.remaining)
+            self.remaining -= amount
+            return amount
+
+    def refund(self, amount):
+        with self._lock:
+            self.remaining += max(0, amount)
+
+
 class SpeedTest:
     """网速测试器 - 测试延迟、下载、上传与满载延迟。
 
@@ -283,7 +301,7 @@ class SpeedTest:
         """按已测得速率把阶段时长压到「预算/速率」，限制在 4–12 秒。"""
         if locked:
             return hard_deadline
-        if time.time() - start < 1.0:
+        if time.monotonic() - start < 1.0:
             return hard_deadline
         rate = meter.recent_mbps()
         if rate <= 0:
@@ -347,8 +365,9 @@ class SpeedTest:
             float(self.config.get("max_duration", MAX_DURATION)))
         self._dl_urls = self._download_urls()
         budget = self._phase_budget("download")
+        self._traffic_budget = _TrafficBudget(budget)
         meter = ThroughputMeter()
-        start = time.time()
+        start = time.monotonic()
         hard_deadline = start + max_duration
         deadline = hard_deadline
         locked = False
@@ -368,12 +387,12 @@ class SpeedTest:
                 started_streams = min(count, DL_MAX_STREAMS)
 
             spawn(DL_STREAMS)
-            while time.time() < deadline and not cancel.is_set():
+            while time.monotonic() < deadline and not cancel.is_set():
                 time.sleep(LIVE_INTERVAL)
                 live = meter.recent_mbps()
                 if live_callback and live > 0:
                     live_callback(live)
-                elapsed = time.time() - start
+                elapsed = time.monotonic() - start
                 if progress_callback:
                     progress = max(elapsed / max_duration,
                                    meter.total_bytes / max(1, budget))
@@ -385,16 +404,15 @@ class SpeedTest:
                     new_deadline = self._smart_deadline(
                         start, hard_deadline, budget, meter, locked)
                     if new_deadline < hard_deadline:
-                        deadline = max(new_deadline, time.time() + 0.3)
+                        deadline = max(new_deadline, time.monotonic() + 0.3)
                         locked = True
-                if (meter.total_bytes >= budget
-                        and time.time() - start >= 2.0):
+                if meter.total_bytes >= budget or all(f.done() for f in futures):
                     break
             self._phase_stop.set()
             self._close_open_streams()
             concurrent.futures.wait(futures, timeout=1.5)
 
-        elapsed = max(time.time() - start, 0.1)
+        elapsed = max(time.monotonic() - start, 0.1)
         loaded_result = self._finish_loaded_probe(loaded, idle_p50, "download")
         if cancel.is_set() and meter.total_bytes <= 10240:
             return {"success": False, "cancelled": True}
@@ -437,7 +455,7 @@ class SpeedTest:
         index = stream_id
         failures = 0
         while (not cancel.is_set() and not self._phase_stop.is_set()
-               and time.time() < deadline):
+               and time.monotonic() < deadline):
             url = urls[index % len(urls)]
             index += 1
             got = self._fetch_stream(url, deadline, meter, stream_id, cancel)
@@ -453,7 +471,7 @@ class SpeedTest:
     def _fetch_stream(self, url, deadline, meter, stream_id, cancel):
         """流式读取单个 URL，按块记入 meter。返回本次读取字节数。"""
         got = 0
-        timeout = max(1.5, min(4.0, deadline - time.time() + 0.5))
+        timeout = max(1.5, min(4.0, deadline - time.monotonic() + 0.5))
         try:
             request = urllib.request.Request(url, headers={
                 "User-Agent": "Mozilla/5.0 NetHelper/2.3",
@@ -465,12 +483,18 @@ class SpeedTest:
                 try:
                     while (not cancel.is_set()
                            and not self._phase_stop.is_set()
-                           and time.time() < deadline):
-                        chunk = response.read(CHUNK_BYTES)
+                           and time.monotonic() < deadline):
+                        budget = getattr(self, "_traffic_budget", None)
+                        requested = budget.take(CHUNK_BYTES) if budget else CHUNK_BYTES
+                        if not requested:
+                            break
+                        chunk = response.read(requested)
+                        if budget:
+                            budget.refund(requested - len(chunk))
                         if not chunk:
                             break
                         got += len(chunk)
-                        meter.add(time.time(), len(chunk), stream_id)
+                        meter.add(time.monotonic(), len(chunk), stream_id)
                         if got >= DL_SOURCE_CAP:
                             break
                 finally:
@@ -497,8 +521,9 @@ class SpeedTest:
             float(duration or UL_DURATION), 0.5,
             float(self.config.get("max_duration", MAX_DURATION)))
         budget = self._phase_budget("upload")
+        self._traffic_budget = _TrafficBudget(budget)
         meter = ThroughputMeter()
-        start = time.time()
+        start = time.monotonic()
         hard_deadline = start + max_duration
         deadline = hard_deadline
         locked = False
@@ -509,12 +534,12 @@ class SpeedTest:
             futures = [executor.submit(
                 self._upload_stream, sid, deadline, meter, cancel)
                 for sid in range(UL_STREAMS)]
-            while time.time() < deadline and not cancel.is_set():
+            while time.monotonic() < deadline and not cancel.is_set():
                 time.sleep(LIVE_INTERVAL)
                 live = meter.recent_mbps()
                 if live_callback and live > 0:
                     live_callback(live)
-                elapsed = time.time() - start
+                elapsed = time.monotonic() - start
                 if progress_callback:
                     progress = max(elapsed / max_duration,
                                    meter.total_bytes / max(1, budget))
@@ -523,16 +548,15 @@ class SpeedTest:
                     new_deadline = self._smart_deadline(
                         start, hard_deadline, budget, meter, locked)
                     if new_deadline < hard_deadline:
-                        deadline = max(new_deadline, time.time() + 0.3)
+                        deadline = max(new_deadline, time.monotonic() + 0.3)
                         locked = True
-                if (meter.total_bytes >= budget
-                        and time.time() - start >= 2.0):
+                if meter.total_bytes >= budget or all(f.done() for f in futures):
                     break
             self._phase_stop.set()
             self._close_open_streams()
             concurrent.futures.wait(futures, timeout=1.5)
 
-        elapsed = max(time.time() - start, 0.1)
+        elapsed = max(time.monotonic() - start, 0.1)
         loaded_result = self._finish_loaded_probe(loaded, idle_p50, "upload")
         if cancel.is_set() and meter.total_bytes <= 10240:
             return {"success": False, "cancelled": True}
@@ -587,7 +611,7 @@ class SpeedTest:
         conn = None
         try:
             while (not cancel.is_set() and not self._phase_stop.is_set()
-                   and time.time() < deadline and sent_total < UL_TOTAL_CAP):
+                   and time.monotonic() < deadline and sent_total < UL_TOTAL_CAP):
                 if conn is None:
                     try:
                         conn = http_connection(parsed, timeout=4)
@@ -596,8 +620,12 @@ class SpeedTest:
                         time.sleep(0.1)
                         break
                     self._register_conn(conn)
-                payload = buffer[:chunk_size]
-                started = time.perf_counter()
+                budget = getattr(self, "_traffic_budget", None)
+                allowed = budget.take(chunk_size) if budget else chunk_size
+                if not allowed:
+                    break
+                payload = buffer[:allowed]
+                started = time.monotonic()
                 try:
                     conn.request("POST", path, body=payload, headers=headers)
                 except (OSError, http.client.HTTPException, socket.timeout):
@@ -605,7 +633,7 @@ class SpeedTest:
                     conn = None
                     time.sleep(0.05)
                     continue
-                sent_at = time.perf_counter()
+                sent_at = time.monotonic()
                 meter.add(sent_at, len(payload), stream_id)
                 sent_total += len(payload)
 

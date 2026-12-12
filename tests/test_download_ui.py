@@ -84,6 +84,24 @@ def test_download_actions_follow_state(window):
     assert window.dl_pause_btn.isHidden()
 
 
+def test_download_start_does_not_check_directory_on_ui_thread(window, monkeypatch):
+    import ui.pages.downloader as page
+    _prepare(window)
+    target = r"Z:\unavailable\downloads"
+    window.settings.update({"download_dir": target})
+    window.dl_url_edit.setText("https://example.com/file.bin")
+    started = []
+    monkeypatch.setattr(page.DownloadWorker, "start", lambda self: started.append(self))
+
+    def unexpected_io(*args, **kwargs):
+        raise AssertionError("directory access on UI thread")
+
+    monkeypatch.setattr(page.os, "makedirs", unexpected_io)
+    window._start_download()
+    assert started
+    assert window._dl.save_dir == target
+
+
 def test_cancel_pending_keeps_start_disabled(window):
     _prepare(window)
     worker = _RunningWorker()

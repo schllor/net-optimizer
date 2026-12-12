@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QLabel, QMessageBox, QSizePolicy, QWidget,
+    QFrame, QGridLayout, QLabel, QMenu, QMessageBox, QSizePolicy, QWidget,
 )
 
 import core.theme as theme
@@ -62,9 +62,12 @@ class DnsPageMixin:
         self.dns_page = page
         layout = vbox(14, (0, 0, 0, 0), page)
 
-        self.dns_restore_btn = ghost_button("恢复自动获取")
-        self.dns_restore_btn.setToolTip("清除手动设置的 DNS，恢复为路由器自动下发")
-        self.dns_restore_btn.clicked.connect(self._restore_dhcp)
+        self.dns_restore_btn = ghost_button("恢复 DNS")
+        self.dns_restore_btn.setToolTip("恢复修改前的配置，或改为自动获取")
+        restore_menu = QMenu(self.dns_restore_btn)
+        restore_menu.addAction("恢复修改前", lambda: self._restore_dhcp(backup=True))
+        restore_menu.addAction("恢复自动获取", self._restore_dhcp)
+        self.dns_restore_btn.setMenu(restore_menu)
 
         self.dns_apply_top_btn = primary_button("应用推荐", None)
         self.dns_apply_top_btn.setEnabled(False)
@@ -417,7 +420,7 @@ class DnsPageMixin:
                 import os
                 backup = self.dns_optimizer.backup_path()
                 if os.path.exists(backup):
-                    hint.setText("已备份当前 DNS，可在「恢复自动获取」中重置")
+                    hint.setText("已备份原 DNS，可在「恢复 DNS → 恢复修改前」中还原")
                 else:
                     hint.setText("应用前会自动备份当前 DNS")
             except Exception:
@@ -727,6 +730,8 @@ class DnsPageMixin:
 
     def _on_dns_set_finished(self, result):
         """DNS 写入结束：提示结果并刷新当前 DNS"""
+        if getattr(self, "_closing", False):
+            return
         self._set_dns_write_busy(False)
         if not result:
             self._set_status("设置 DNS 未完成，请重试", "error", 5000)
@@ -748,33 +753,36 @@ class DnsPageMixin:
             self._notify("DNS 设置失败", "error")
             self._set_status(f"DNS 设置失败：{message}", "error", 6000)
 
-    def _restore_dhcp(self):
-        """恢复为自动获取 DNS（后台执行）"""
+    def _restore_dhcp(self, backup=False):
+        """恢复修改前的配置，或由用户明确选择自动获取。"""
         if getattr(self, "_dns_write_busy", False):
             self._set_status("正在写入 DNS，请稍候", "warn")
             return
+        title = "恢复修改前的 DNS" if backup else "恢复自动获取DNS"
+        detail = ("将还原最近一次修改前的 DNS，保留各网卡原来的自动或手动获取方式。"
+                  if backup else "将把所有活动网卡的 DNS 改为自动获取，由路由器重新下发。")
         reply = QMessageBox.question(
-            self, "恢复自动获取DNS",
-            "将把所有活动网卡的 DNS 恢复为「自动获取（DHCP）」，\n"
-            "也就是由路由器重新下发 DNS。\n\n是否继续？",
+            self, title, detail + "\n\n是否继续？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if reply != QMessageBox.Yes:
             return
 
-        self._set_status("正在恢复自动获取DNS...")
+        self._set_status("正在恢复 DNS…")
         self._set_dns_write_busy(True)
-        worker = DnsRestoreWorker()
+        worker = DnsRestoreWorker(backup=backup)
         worker.done.connect(self._on_dns_restore_finished)
         self._dns_action_worker = worker
         self._start_worker(worker)
 
     def _on_dns_restore_finished(self, result):
         """恢复 DHCP 结束"""
+        if getattr(self, "_closing", False):
+            return
         self._set_dns_write_busy(False)
         if not result:
-            self._set_status("恢复自动获取 DNS 未完成，请重试", "error", 5000)
-            self._notify("恢复自动获取 DNS 未完成，请重试", "error")
+            self._set_status("恢复 DNS 未完成，请重试", "error", 5000)
+            self._notify("恢复 DNS 未完成，请重试", "error")
             return
         success, message = result
         self._dns_action_worker = None
@@ -784,5 +792,5 @@ class DnsPageMixin:
             self._set_status("就绪")
         else:
             QMessageBox.warning(self, "恢复失败", message)
-            self._notify("恢复自动获取 DNS 失败", "error")
-            self._set_status(f"恢复自动获取 DNS 失败：{message}", "error", 6000)
+            self._notify("恢复 DNS 失败", "error")
+            self._set_status(f"恢复 DNS 失败：{message}", "error", 6000)

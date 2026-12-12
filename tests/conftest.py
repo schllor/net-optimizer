@@ -21,6 +21,10 @@ if str(SRC) not in sys.path:
 # 离屏渲染：不需要真实显示器，打包后的 Qt 也能正常画像素
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# 测试默认只用内置引擎，避免探测/启动本机已装的外部工具。
+# 引擎相关测试会显式 delenv 或传 preference 覆盖。
+os.environ.setdefault("NETHELPER_ENGINES", "0")
+
 
 # ---------------------------------------------------------------- Qt 应用
 @pytest.fixture(scope="session")

@@ -9,9 +9,10 @@ from PySide6.QtGui import QAction, QColor, QCursor, QPainter, QPen
 from PySide6.QtWidgets import QMenu, QWidget
 
 import core.theme as theme
+from core.engines import create_chart
 from core.version import __version__
 from ui.kit import (
-    AreaChart, Bars, Card, Gauge, MiniGrid, Pill, Segmented, card_head, font,
+    Bars, Card, Gauge, MiniGrid, Pill, Segmented, card_head, font,
     ghost_button, hbox, hline, ic, lbl, mono, page_head, primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
@@ -149,13 +150,15 @@ class SpeedPageMixin:
         head.addStretch()
         self.speed_state_pill = Pill("待测试", "dim", None)
         head.addWidget(self.speed_state_pill)
+        self.speed_engine_pill = Pill("引擎：内置", "dim", None, small=True)
+        head.addWidget(self.speed_engine_pill)
         self.speed_gauge_card.body.addLayout(head)
         self.speed_gauge_card.body.addSpacing(14)
 
         self.speed_gauge = _SpeedGauge()
         self.speed_gauge_card.body.addWidget(self.speed_gauge, 1)
 
-        self.speed_chart = AreaChart()
+        self.speed_chart = create_chart()
         self.speed_chart.setFixedHeight(64)
         self.speed_chart.hide()
         self.speed_gauge_card.body.addWidget(self.speed_chart)
@@ -662,6 +665,8 @@ class SpeedPageMixin:
         self.speed_cancel_btn.show()
         self.speed_state_pill.setText("测速中")
         self.speed_state_pill.set_tone("warn")
+        self.speed_engine_pill.setText("引擎：检测中")
+        self.speed_engine_pill.set_tone("dim")
         self.speed_foot_label.setText("正在测速...")
         self.net_dn_label.show()
         self.net_up_label.show()
@@ -692,6 +697,7 @@ class SpeedPageMixin:
 
         worker = SpeedTestWorker()
         self._speed_worker = worker
+        worker.engine.connect(self._on_speed_engine)
         worker.status.connect(self._on_speed_status)
         worker.live.connect(self._on_speed_live)
         worker.upline.connect(self._on_speed_uplive)
@@ -711,6 +717,14 @@ class SpeedPageMixin:
         """测速状态更新"""
         self.speed_status_label.setText(text)
         self.speed_foot_label.setText(text)
+
+    def _on_speed_engine(self, text):
+        """显示本次测速实际使用的引擎（worker 在选择后发出）。"""
+        pill = getattr(self, "speed_engine_pill", None)
+        if pill is None:
+            return
+        pill.setText(text)
+        pill.set_tone("dim" if "内置" in text else "ok")
 
     def _push_chart(self, value, upload=False):
         """把一次实时采样写进曲线；满刻度随峰值自动放大。"""

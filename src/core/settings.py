@@ -43,6 +43,13 @@ DEFAULTS = {
     "last_update_check": "",
     # 历史保留
     "history_retention_days": 0,   # 0 = 只按条数保留
+    # 引擎（能力 -> 提供者）；auto 由注册表按能力决定顺序
+    "download_engine": "auto",     # auto / external / aria2 / builtin
+    "speed_engine": "auto",        # auto / external / librespeed / ookla / builtin
+    "dns_engine": "auto",          # auto / external / dnspython / builtin
+    "chart_engine": "auto",        # auto / external / pyqtgraph / builtin
+    "engine_allow_install": True,
+    "engine_install_consented": False,
 }
 
 

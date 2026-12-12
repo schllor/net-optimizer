@@ -140,6 +140,7 @@ class SettingsPageMixin:
 
         right = body.right
         right.addWidget(self._settings_download_card())
+        right.addWidget(self._settings_engine_card())
         right.addWidget(self._settings_about_card())
         right.addWidget(self._settings_privacy_card(), 1)
 
@@ -184,6 +185,13 @@ class SettingsPageMixin:
         self.set_download_mirror.setToolTip(
             "启用后会把下载链接发送给镜像站点做测速；关闭则只从原始地址下载")
 
+        # 引擎选择：auto 由注册表决定；外部失败会自动回退内置。
+        self.set_download_engine = Segmented(["自动", "aria2", "内置"], 0)
+        self.set_speed_engine = Segmented(["自动", "外部", "内置"], 0)
+        self.set_dns_engine = Segmented(["自动", "外部", "内置"], 0)
+        self.set_chart_engine = Segmented(["自动", "外部", "内置"], 0)
+        self.set_engine_install = Switch(True)
+
         self.set_download_dir = QLineEdit()
         self.set_download_dir.setPlaceholderText(
             os.path.join(get_data_dir(), "downloads"))
@@ -203,6 +211,10 @@ class SettingsPageMixin:
         for edit in (self.set_download_dir, self.set_report_dir,
                      self.set_server_url):
             edit.textChanged.connect(self._schedule_settings_save)
+        for seg in (self.set_download_engine, self.set_speed_engine,
+                    self.set_dns_engine, self.set_chart_engine):
+            seg.currentChanged.connect(self._schedule_settings_save)
+        self.set_engine_install.toggled.connect(self._schedule_settings_save)
         self.set_server_mode.currentChanged.connect(
             self._schedule_settings_save)
         self.set_appearance.currentChanged.connect(
@@ -350,6 +362,94 @@ class SettingsPageMixin:
                            os.path.join(get_data_dir(), "reports")),
         ], first=True))
         return card
+
+    def _settings_engine_card(self):
+        card = Card(16, 0)
+        card.body.addWidget(self._section("07", "引擎", [
+            self._set_row("下载引擎", "aria2 可用时优先；失败自动回退内置",
+                          self.set_download_engine),
+            self._set_row("测速引擎", "外部 = LibreSpeed / Ookla；无实时曲线",
+                          self.set_speed_engine),
+            self._set_row("DNS 引擎", "外部 = dnspython（EDNS / DoH / IPv6）",
+                          self.set_dns_engine),
+            self._set_row("图表引擎", "外部 = pyqtgraph；需完整构建",
+                          self.set_chart_engine),
+            self._set_row("允许下载引擎", "首次安装会弹出许可与校验确认",
+                          self.set_engine_install),
+        ], first=True))
+
+        status = hbox(8, (0, 12, 0, 0))
+        self.engine_status_label = lbl("引擎状态未检测", 8, theme.TEXT_3)
+        self.engine_status_label.setWordWrap(True)
+        status.addWidget(self.engine_status_label, 1)
+        status.addWidget(self._inline_button("检测", self._detect_engines))
+        status.addWidget(
+            self._inline_button("下载引擎", self._install_missing_engines))
+        card.body.addLayout(status)
+        return card
+
+    def _load_engine_choice(self, seg, key, values, aliases=None):
+        aliases = aliases or {}
+        raw = str(self.settings.get(key, "auto") or "auto").strip().lower()
+        index = aliases.get(raw)
+        if index is None:
+            index = values.index(raw) if raw in values else 0
+        seg.set_current(index, force=True)
+
+    def _detect_engines(self):
+        try:
+            from core.engines import engine_status, refresh
+            refresh()
+            rows = engine_status()
+        except Exception as exc:  # noqa: BLE001 - 检测失败只影响提示文案
+            self.engine_status_label.setText(f"检测失败：{exc}")
+            return
+        parts = []
+        seen = set()
+        for row in rows:
+            key = (row["capability"], row["id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            state = (row["version"] or "可用") if row["available"] else (
+                row.get("reason") or "未安装")
+            parts.append(f"{row['name']}：{state}")
+        self.engine_status_label.setText(" · ".join(parts))
+
+    def _install_missing_engines(self):
+        if not self.settings.get_bool("engine_allow_install", True):
+            QMessageBox.information(
+                self, "下载引擎", "已关闭引擎下载，请先开启「允许下载引擎」。")
+            return
+        if not self.settings.get_bool("engine_install_consented", False):
+            reply = QMessageBox.question(
+                self, "下载引擎",
+                "将从官方 GitHub 下载 aria2c 与 LibreSpeed CLI（约 6MB）。\n"
+                "aria2c：GPL-2.0+；LibreSpeed CLI：LGPL-3.0。\n"
+                "安装前会校验 SHA-256，失败自动回退内置。是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+            self.settings.update({"engine_install_consented": True})
+        from ui.workers import EngineInstallWorker
+        worker = EngineInstallWorker(["aria2", "librespeed"], self)
+        worker.progress.connect(
+            lambda _pct, text: self.engine_status_label.setText(text))
+        worker.done.connect(self._on_engines_installed)
+        self._start_worker(worker)
+
+    def _on_engines_installed(self, result):
+        self._detect_engines()
+        if not isinstance(result, dict):
+            return
+        failed = result.get("failed") or []
+        if failed:
+            self._set_status(
+                "部分引擎安装失败：" + "、".join(
+                    f"{name}（{msg}）" for name, msg in failed),
+                "error", 6000)
+        elif result.get("installed"):
+            self._set_status("引擎安装完成", "ok")
 
     def _path_row(self, title, edit, empty_text):
         label = lbl("", 8, theme.TEXT_3)
@@ -634,6 +734,23 @@ class SettingsPageMixin:
                 self.settings.get_bool("traffic_include_vpn", False))
             self.set_download_mirror.setChecked(
                 self.settings.get_bool("download_mirror", True))
+            self._load_engine_choice(
+                self.set_download_engine, "download_engine",
+                ("auto", "aria2", "builtin"))
+            self._load_engine_choice(
+                self.set_speed_engine, "speed_engine",
+                ("auto", "external", "builtin"),
+                aliases={"librespeed": 1, "ookla": 1})
+            self._load_engine_choice(
+                self.set_dns_engine, "dns_engine",
+                ("auto", "external", "builtin"),
+                aliases={"dnspython": 1})
+            self._load_engine_choice(
+                self.set_chart_engine, "chart_engine",
+                ("auto", "external", "builtin"),
+                aliases={"pyqtgraph": 1, "painter": 2})
+            self.set_engine_install.setChecked(
+                self.settings.get_bool("engine_allow_install", True))
             self.set_tray.setChecked(
                 self.settings.get_bool("tray_enabled", True))
             self.set_close_tray.setChecked(
@@ -673,6 +790,15 @@ class SettingsPageMixin:
             "speed_server_url": self.set_server_url.text().strip(),
             "speed_ignore_proxy": self.set_ignore_proxy.isChecked(),
             "download_mirror": self.set_download_mirror.isChecked(),
+            "download_engine": ("auto", "aria2", "builtin")[
+                self.set_download_engine.current()],
+            "speed_engine": ("auto", "external", "builtin")[
+                self.set_speed_engine.current()],
+            "dns_engine": ("auto", "external", "builtin")[
+                self.set_dns_engine.current()],
+            "chart_engine": ("auto", "external", "builtin")[
+                self.set_chart_engine.current()],
+            "engine_allow_install": self.set_engine_install.isChecked(),
             "animations": self.set_animations.isChecked(),
             "native_api": self.set_native_api.isChecked(),
             "traffic_include_vpn": self.set_traffic_vpn.isChecked(),

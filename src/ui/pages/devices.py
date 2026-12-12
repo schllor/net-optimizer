@@ -271,7 +271,7 @@ class DevicesPageMixin:
                                theme.TEXT_MAIN, 500))
         if dev.get("self"):
             name_row.addWidget(_badge("本机", theme.MINT, theme.MINT_LINE,
-                                      "#0f8bffd1"))
+                                      theme.MINT_DIM_SOFT))
         elif unknown:
             name_row.addWidget(_badge("未知", theme.WARNING, theme.AMBER_LINE))
         name_row.addStretch()

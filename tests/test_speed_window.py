@@ -12,8 +12,8 @@ from core.speed_test import SpeedTest
 
 
 def _fake_stream(self, stream_id, deadline, meter, cancel):
-    while time.time() < deadline and not cancel.is_set():
-        meter.add(time.time(), 100 * 1024, stream_id)
+    while time.monotonic() < deadline and not cancel.is_set():
+        meter.add(time.monotonic(), 100 * 1024, stream_id)
         time.sleep(0.05)
 
 
@@ -43,8 +43,8 @@ def test_download_cancel_returns_early(monkeypatch):
 
 def test_upload_speed_uses_meter(monkeypatch):
     def fake_upload(self, stream_id, deadline, meter, cancel):
-        while time.time() < deadline and not cancel.is_set():
-            meter.add(time.time(), 64 * 1024, stream_id)
+        while time.monotonic() < deadline and not cancel.is_set():
+            meter.add(time.monotonic(), 64 * 1024, stream_id)
             time.sleep(0.05)
         return 0
 

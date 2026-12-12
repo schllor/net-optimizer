@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "note": "外部引擎清单。只允许官方 HTTPS 地址；sha256 为发布时必须锁定的校验值。",
+  "engines": [
+    {
+      "id": "aria2",
+      "capability": "download",
+      "name": "aria2c",
+      "version": "1.37.0",
+      "url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
+      "sha256": "67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288",
+      "size": 2475379,
+      "archive": "zip",
+      "exe": "aria2c.exe",
+      "license": "GPL-2.0-or-later",
+      "source": "https://github.com/aria2/aria2"
+    },
+    {
+      "id": "librespeed",
+      "capability": "speedtest",
+      "name": "librespeed-cli",
+      "version": "1.0.14",
+      "url": "https://github.com/librespeed/speedtest-cli/releases/download/v1.0.14/librespeed-cli_1.0.14_windows_amd64.zip",
+      "sha256": "324f9bc16f3b9bb6bfa6af89bad1e3e5183ae8c91464b3cb3fc2db8df1d6b503",
+      "size": 3835588,
+      "archive": "zip",
+      "exe": "librespeed-cli.exe",
+      "license": "LGPL-3.0-only",
+      "source": "https://github.com/librespeed/speedtest-cli"
+    }
+  ]
+}

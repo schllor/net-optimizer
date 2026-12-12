@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 import core.theme as theme
 from ui.kit import Dot, hbox, lbl
 
-_CLOSE_HOVER = "#c42b1c"
+_CLOSE_HOVER = theme.WINDOW_CLOSE_HOVER
 
 
 class WindowGrip(QWidget):

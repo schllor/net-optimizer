@@ -125,6 +125,7 @@ def _make_dl(total, supports_range=True, max_conn=8):
     import threading
     d.url = "https://example.com/f.zip"
     d.orig_url = d.url
+    d.etag = '"fixture-v1"'
     d.max_workers = max_conn
     d.max_conn = max_conn
     d.mirror = False

@@ -26,6 +26,8 @@ class _Handler(BaseHTTPRequestHandler):
     data = b""
     rate = 0
     allow_range = True
+    include_length = True
+    etag = ""
     chunk = 32 * 1024
     lock = threading.Lock()
     state = None
@@ -35,7 +37,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         self.send_response(200)
-        self.send_header("Content-Length", str(len(self.data)))
+        if self.include_length:
+            self.send_header("Content-Length", str(len(self.data)))
+        if self.etag:
+            self.send_header("ETag", self.etag)
         self.send_header("Accept-Ranges",
                          "bytes" if self.allow_range else "none")
         self.end_headers()
@@ -59,7 +64,13 @@ class _Handler(BaseHTTPRequestHandler):
                              f"bytes {start}-{end}/{total}")
         else:
             self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
+        if self.include_length:
+            self.send_header("Content-Length", str(len(body)))
+        else:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        if self.etag:
+            self.send_header("ETag", self.etag)
         self.send_header("Accept-Ranges",
                          "bytes" if self.allow_range else "none")
         self.end_headers()
@@ -83,12 +94,14 @@ class _Handler(BaseHTTPRequestHandler):
                 self.state["active"] -= 1
 
 
-def _start_server(data, rate=0, allow_range=True):
+def _start_server(data, rate=0, allow_range=True, include_length=True, validator=True):
     state = {"active": 0, "peak": 0, "gets": 0, "lock": threading.Lock()}
     handler = type("Handler", (_Handler,), {
         "data": data,
         "rate": rate,
         "allow_range": allow_range,
+        "include_length": include_length,
+        "etag": '"' + hashlib.sha256(data).hexdigest() + '"' if validator else "",
         "lock": state["lock"],
         "state": state,
     })
@@ -179,7 +192,7 @@ def test_cancel_then_resume(tmp_path, net_env):
 
     assert d2.completed, d2.error
     assert d2.resumed is True
-    assert d2.filepath == d.filepath
+    assert d2.filepath == d.filepath.removesuffix(".part")
     assert _sha256_file(d2.filepath) == hashlib.sha256(data).hexdigest()
 
 
@@ -195,6 +208,153 @@ def test_pick_source_skips_dead_and_cooling():
     assert d._pick_source_locked() == -1
     assert d._has_usable_source_locked() is False
     assert d._all_sources_dead_locked() is False  # 只是冷却，不是永久失效
+
+
+@pytest.mark.parametrize("size", [0, 2 * 1024 * 1024])
+def test_unknown_length_waits_for_eof(tmp_path, net_env, size):
+    data = random.Random(14).randbytes(size)
+    srv, _, url = _start_server(data, rate=RATE, allow_range=False, include_length=False)
+    try:
+        d = Downloader(url, str(tmp_path))
+        d.start(timeout=10)
+        assert d.completed, d.error
+        assert open(d.filepath, "rb").read() == data
+        assert not any(t.is_alive() for t in d._threads)
+        assert not d.filepath.endswith(".part")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_same_size_existing_file_is_preserved(tmp_path, net_env):
+    target = tmp_path / "file.bin"
+    target.write_bytes(b"OLD!")
+    srv, _, url = _start_server(b"NEW!")
+    try:
+        d = Downloader(url, str(tmp_path))
+        d.start(timeout=5)
+        assert d.completed, d.error
+        assert target.read_bytes() == b"OLD!"
+        assert open(d.filepath, "rb").read() == b"NEW!"
+        assert d.filepath != str(target)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("changed,validator", [(True, True), (False, False)])
+def test_resume_restarts_if_version_changed_or_unverifiable(tmp_path, net_env, changed, validator):
+    data = b"A" * (2 * 1024 * 1024)
+    srv, _, url = _start_server(data, validator=validator)
+    try:
+        first = Downloader(url, str(tmp_path))
+        first.probe()
+        first.state_path = first.filepath + ".netmeta.json"
+        with open(first.filepath, "wb") as f:
+            f.write(data)
+        first._init_segments()
+        first._segs[0].pos += 32768
+        first._save_state()
+        new_data = b"B" * len(data) if changed else data
+        srv.RequestHandlerClass.data = new_data
+        if changed:
+            srv.RequestHandlerClass.etag = '"changed"'
+        second = Downloader(url, str(tmp_path))
+        second.start(timeout=5)
+        assert second.completed, second.error
+        assert not second.resumed
+        assert open(second.filepath, "rb").read() == new_data
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_publish_preserves_file_created_during_download(tmp_path, net_env, monkeypatch):
+    srv, _, url = _start_server(b"download")
+    original = Downloader._finish_check
+
+    def race(self):
+        (tmp_path / "file.bin").write_bytes(b"another program")
+        original(self)
+
+    monkeypatch.setattr(Downloader, "_finish_check", race)
+    try:
+        d = Downloader(url, str(tmp_path))
+        d.start(timeout=5)
+        assert d.completed, d.error
+        assert (tmp_path / "file.bin").read_bytes() == b"another program"
+        assert open(d.filepath, "rb").read() == b"download"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_remote_change_during_transfer_never_publishes(tmp_path, net_env, monkeypatch):
+    srv, _, url = _start_server(b"original")
+    d = Downloader(url, str(tmp_path))
+    probe = d._head_probe
+
+    def change_after_probe(cancel=None):
+        info = probe(cancel)
+        srv.RequestHandlerClass.etag = '"new-version"'
+        return info
+
+    monkeypatch.setattr(d, "_head_probe", change_after_probe)
+    try:
+        d.start(timeout=5)
+        assert not d.completed
+        assert "已更新" in d.error
+        assert not (tmp_path / "file.bin").exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_short_disk_write_does_not_advance_progress(tmp_path, monkeypatch):
+    import io
+
+    class Response(io.BytesIO):
+        status = 206
+        headers = {"Content-Range": "bytes 0-3/4"}
+
+    class ShortFile(io.BytesIO):
+        def write(self, data):
+            return super().write(data[:1])
+
+    d = Downloader("https://example.com/f", str(tmp_path))
+    d.total_size = 4
+    d.supports_range = True
+    d._init_segments()
+    monkeypatch.setattr(downloader, "open_url", lambda *args: Response(b"data"))
+    with pytest.raises(OSError, match="写入不完整"):
+        d._download_range(ShortFile(), d._segs[0], 0, d.url, 0, 3)
+    assert d._segs[0].pos == 0
+
+
+def test_pause_eof_is_not_success_for_unknown_length(tmp_path, monkeypatch):
+    d = Downloader("https://example.com/f", str(tmp_path))
+    d._init_segments()
+
+    class Response:
+        headers = {}
+        reads = 0
+
+        def read(self, _n):
+            self.reads += 1
+            if self.reads == 1:
+                return b"first chunk"
+            d.pause()
+            return b""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(downloader, "open_url", lambda *args: Response())
+    with open(tmp_path / "partial", "w+b") as f:
+        d._stream_body(f, d._segs[0], 0)
+    assert d.is_paused()
+    assert not d._stream_done
+    assert not d.completed
 
 
 def test_lane_snapshot_exposes_real_segments():

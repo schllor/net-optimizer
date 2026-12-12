@@ -11,8 +11,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 import core.theme as theme
+from core.engines import create_chart
 from ui.kit import (
-    AreaChart, Card, Metric, Pill, ScoreRing, card_head, eyebrow, ghost_button,
+    Card, Metric, Pill, ScoreRing, card_head, eyebrow, ghost_button,
     hbox, hline, ic, lbl, mono, page_head, primary_button, vbox,
 )
 from ui.responsive import ResponsiveColumns
@@ -109,7 +110,7 @@ class HomePageMixin:
                                    align=Qt.AlignCenter)
         self.home_chart_hint.setContentsMargins(0, 18, 0, 0)
         throughput.body.addWidget(self.home_chart_hint)
-        self.home_chart = AreaChart([], [])
+        self.home_chart = create_chart([], [])
         self.home_chart.setMinimumHeight(120)
         throughput.body.addWidget(self.home_chart, 1)
 

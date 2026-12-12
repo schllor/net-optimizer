@@ -12,11 +12,11 @@
 | --- | --- |
 | 一键诊断 | 自动检查网卡、IP、网关、DNS、互联网连通性、代理等多项状态（7 项检测并发执行），可复制或**导出报告** |
 | 一键修复 | 刷新 DNS 缓存、重置 Winsock / TCP-IP、释放重获 IP、清除代理，修复后可一键重新诊断 |
-| 网速测试 | 自动探测最近测速节点（LibreSpeed / Cloudflare / 国内镜像兜底）+ 多流上下行、P50/P95/抖动/丢包、满载延迟与缓冲膨胀评级、实时速率曲线，测试过程可随时取消 |
-| DNS 优化 | 多轮热/冷域名查询，按 P95 排名，推荐最优 DNS，并校验 DoH 可用性；支持备份后恢复自动获取 |
+| 网速测试 | 自动探测最近测速节点（LibreSpeed / Cloudflare / 国内镜像兜底）+ 多流上下行、P50/P95/抖动/丢包、满载延迟与缓冲膨胀评级、实时速率曲线；可选 LibreSpeed CLI / 已装 Ookla，测试过程可随时取消 |
+| DNS 优化 | 多轮热/冷域名查询，按 P95 排名，推荐最优 DNS，并校验 DoH 可用性；可切换 dnspython（EDNS / DoH / IPv6），支持备份后恢复自动获取 |
 | Wi-Fi 检测 | 原生 WlanAPI 读取信号强度、信道、速率；可扫描附近网络并给出信道建议 |
 | 局域网设备 | 读取系统邻居表并用 ARP 验证在线状态，支持**自定义设备名称**、限速 / 封禁操作引导 |
-| 多线程下载器 | 动态分块 + 自适应并发 + 多源加速，支持暂停 / 取消 / 断点续传，大文件自动提速；泳道图展示真实分片，完成后可直接打开文件 |
+| 多线程下载器 | 动态分块 + 自适应并发 + 多源加速，支持暂停 / 取消 / 断点续传，大文件自动提速；可切换 aria2c 引擎（RPC），泳道图展示真实分片，完成后可直接打开文件 |
 | 设置 | 自动保存；外观（深色 / 浅色 / 跟随系统）、测速节点与流量上限、测速时长、DNS 轮数、历史条数与保留天数、下载并发连接、镜像加速、原生 API、VPN 流量、托盘与通知开关 |
 | 桌面集成 | 系统托盘常驻（关闭到托盘、快速体检 / 测速）、任务完成通知、断网提醒；Ctrl+1…0 切页、F5 刷新、Ctrl+, 设置 |
 
@@ -78,6 +78,7 @@ pyinstaller packaging/网络优化助手.spec --noconfirm --workpath packaging/b
 ├── src/                      # 应用源码（运行与打包的根目录）
 │   ├── main.py               # 程序入口：字体、图标与主窗口装配
 │   ├── core/                 # 核心逻辑（与界面无关）
+│   │   ├── engines/          #   能力/引擎层：注册表、安装、aria2/CLI/DNS 适配器
 │   │   ├── diagnostic.py     #   网络诊断
 │   │   ├── repair.py         #   网络修复
 │   │   ├── speed_test.py     #   网速测试
@@ -101,6 +102,7 @@ pyinstaller packaging/网络优化助手.spec --noconfirm --workpath packaging/b
 │   │   ├── version.py        #   版本号
 │   │   └── paths.py          #   运行路径处理（源码 / 打包）
 │   ├── ui/
+│   │   ├── charts/           #   图表提供者（pyqtgraph 可选，缺失回退手绘）
 │   │   ├── main_window.py    #   主窗口：模块装配、导航、线程生命周期
 │   │   ├── shell.py          #   窗口骨架：侧边栏、内容区、全局样式与调色板
 │   │   ├── titlebar.py       #   自绘标题栏（无边框窗口的拖动与窗口按钮）
@@ -125,6 +127,12 @@ pyinstaller packaging/网络优化助手.spec --noconfirm --workpath packaging/b
 │       ├── fonts/            #   字体目录（不含专有字体）
 │       └── icons/            #   应用图标 app.png / app.ico
 ├── tests/                    # 单元测试（pytest）
+├── AGENTS.md                 # AI 协作路由与红线（≤100 行）
+├── CLAUDE.md                 # 一行指向 AGENTS.md
+├── docs/
+│   ├── DESIGN.md             # 设计规则（数值唯一源在 theme.py）
+│   ├── specs/                # 功能 Spec 与模板
+│   └── adr/                  # 架构 / 许可证决策记录
 ├── packaging/                # 打包相关
 │   ├── 网络优化助手.spec      #   PyInstaller 配置
 │   ├── build.bat             #   一键打包脚本
@@ -158,9 +166,10 @@ pyinstaller packaging/网络优化助手.spec --noconfirm --workpath packaging/b
 ## 技术栈
 
 - **界面**：PySide6 (Qt6)，Fusion 风格 + 自定义 QSS 主题
+- **引擎层**：能力 → 提供者；下载可接 aria2c，测速可接 LibreSpeed CLI / 已装 Ookla，DNS 可接 dnspython，图表可接 pyqtgraph；外部引擎失败自动回退内置
 - **系统信息**：psutil（可选，用于流量统计兜底）
 - **Windows 原生接口**：ctypes 调用 WlanAPI / IP Helper API，无需额外依赖；失败时回退 `netsh` / `ipconfig` / `arp`
-- **打包**：PyInstaller（单文件；排除 Qt3D / WebEngine / Multimedia / QML / PDF / 图片解码 / 翻译包等无关组件，EXE 约 31MB）
+- **打包**：PyInstaller（单文件；默认不包含 numpy/pyqtgraph，完整图表构建需 `NETHELPER_CHARTS=1`；EXE 约 36MB）
 
 ---
 
@@ -174,6 +183,7 @@ pyinstaller packaging/网络优化助手.spec --noconfirm --workpath packaging/b
 - **镜像加速**：开启时，大文件下载会把原始下载链接发送给 GitHub / Modrinth 等镜像站做吞吐测速；可在设置页或下载页关闭，关闭后只连接原始地址。
 - **测速节点**：测速会连接 librespeed.org 公开列表中的节点或用户自定义节点，节点方能看到你的出口 IP（任何在线测速都如此）；可在设置中改为自定义节点，测速过程不发送任何设备信息或历史记录。
 - **修复与 DNS 操作**：一键修复执行标准的网络重置命令（`ipconfig /flushdns`、`netsh winsock reset` 等），应用 DNS 前会备份原配置，失败自动回滚；所有写操作均有二次确认。
+- **引擎下载**：只有你点击「下载引擎」并确认后，程序才会访问官方 GitHub 下载 aria2c / LibreSpeed CLI，安装前校验 SHA-256；不下载 Ookla，不上传任何设备信息。
 - **仓库不含隐私数据**：`.gitignore` 已屏蔽 `data/` 目录、运行日志、构建产物与专有字体，仓库中仅包含源代码与文档。
 
 ---
@@ -183,7 +193,11 @@ pyinstaller packaging/网络优化助手.spec --noconfirm --workpath packaging/b
 - **测速节点**：公共 LibreSpeed 节点多在境外，国内网络下延迟可能偏高；带 PoW / 人机验证的站点（如部分高校现网）无法脚本测速，可改用未防护的 LibreSpeed 站点或本地镜像。节点列表不可达时会回退内置 Cloudflare / npmmirror，不影响测速可用性。
 - **浅色外观**：浅色下原本的「黑卡」会变为浅色卡（颜色令牌随主题整体翻转），黑白节奏与深色不同；如觉得不适可继续使用深色。
 - **历史口径**：v2.3.0 起吞吐按 SI Mbps（1e6）计算，与旧记录相差 <5%；历史页「最长连续」按 35 天、活跃天数按 30 天统计，两者窗口尚未统一。
-- **下载目录**：若把保存位置设为已断开的网络盘，目录检查仍在界面线程执行，可能短暂卡顿（计划在 v2.4 移入后台任务）。
+- **安全续传**：未完成的下载使用 `.part` 临时文件，完成后才生成最终文件；已有成品会自动避让同名。续传要求远端 ETag 或 Last-Modified 与保存的版本一致；缺少版本凭据、远端文件已更新或旧版续传记录都会从头下载，以避免拼接不同版本。
+- **DNS 恢复**：「恢复 DNS」菜单可选择「恢复修改前」（保留各接口原来的自动或手动获取方式）或「恢复自动获取」。修改前必须成功保存完整备份；任一接口应用失败会尝试还原所有目标接口，并明确提示恢复失败的情况。
+- **下载目录**：下载启动时在后台创建和检查保存目录；无法访问时明确显示失败，不会静默改存其他位置。
+- **外部引擎**：aria2c / LibreSpeed CLI 按需下载（约 6MB），首次使用需联网；安装失败或引擎缺失时自动回退内置实现。外部测速只返回最终结果，没有实时曲线；Ookla 仅检测用户自行安装的版本，不随包分发。
+- **图表引擎**：pyqtgraph 仅在 `NETHELPER_CHARTS=1` 的完整构建中可用，默认使用手绘图表。
 - `ui_density` / `ui_font_scale` 为预留配置键，当前版本尚未接线。
 
 ---

@@ -685,8 +685,10 @@ class ShellMixin:
             palette.setColor(QPalette.ColorRole.Highlight, QColor(theme.PAPER))
             palette.setColor(QPalette.ColorRole.HighlightedText, QColor(theme.TEXT_ON_ACCENT))
             palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(TEXT_LIGHT))
-            app.setPalette(palette)
-            app.setStyleSheet(global_qss)
+            if palette != app.palette():
+                app.setPalette(palette)
+            if app.styleSheet() != global_qss:
+                app.setStyleSheet(global_qss)
 
     def _normalize_label_backgrounds(self, root=None):
         root = root or self

@@ -480,7 +480,7 @@ class WifiPageMixin:
         name_row.addWidget(lbl(name, 11, theme.TEXT_MAIN, 500))
         if current:
             name_row.addWidget(_badge(
-                "当前", theme.MINT, theme.MINT_LINE, "#0f8bffd1"))
+                "当前", theme.MINT, theme.MINT_LINE, theme.MINT_DIM_SOFT))
         name_row.addStretch()
         text.addLayout(name_row)
         text.addWidget(mono(meta, 9, theme.TEXT_3, 0.2))

@@ -5,8 +5,6 @@
 工作线程位于 ui/workers.py，公共配色位于 ui/common.py。
 """
 
-import time
-
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox
 from PySide6.QtCore import Qt, QEvent, QTimer, QByteArray
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
@@ -49,6 +47,7 @@ _TASK_LABELS = {
     "WifiDiagWorker": "诊断信息收集",
     "DeviceScanWorker": "局域网扫描",
     "DownloadWorker": "文件下载",
+    "EngineInstallWorker": "引擎安装",
 }
 
 # 这些是轻量读取任务，不点亮顶部进度条/不弹完成通知
@@ -628,6 +627,20 @@ class MainWindow(ShellMixin, HomePageMixin, DiagnosePageMixin, RepairPageMixin,
 
     def closeEvent(self, event):
         """窗口关闭时确保所有线程安全退出"""
+        if self._closing:
+            if self._shutdown_pending():
+                event.ignore()
+            else:
+                timer = getattr(self, "_shutdown_timer", None)
+                if timer is not None:
+                    timer.stop()
+                tray = getattr(self, "_tray", None)
+                if tray is not None:
+                    tray.hide()
+                event.accept()
+                if self._force_quit:
+                    QTimer.singleShot(0, QApplication.instance().quit)
+            return
         # 设置页可能还有未落盘的防抖保存，先立即写入再退出
         settings_timer = getattr(self, "_settings_timer", None)
         if settings_timer is not None and settings_timer.isActive():
@@ -659,7 +672,6 @@ class MainWindow(ShellMixin, HomePageMixin, DiagnosePageMixin, RepairPageMixin,
         sampler = getattr(self, "net_sampler", None)
         if sampler is not None:
             sampler.stop()
-            sampler.wait(1500)
 
         # 停止顶部进度条动画，避免退出时定时器仍在运行
         self._closing = True
@@ -687,22 +699,31 @@ class MainWindow(ShellMixin, HomePageMixin, DiagnosePageMixin, RepairPageMixin,
                 except Exception:
                     pass
 
-        # 统一截止时间，避免逐个线程各等 3 秒导致关闭明显变慢
-        deadline = time.monotonic() + 2.0
-        for w in list(self._workers):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            if w.isRunning():
-                w.wait(int(remaining * 1000))
-        # 仍在运行的线程必须保留 Python 引用：最后一个引用被回收时
-        # QThread C++ 对象会在运行中被析构，触发 abort。已结束的也先保留，
-        # 避免队列里尚未送达的 done 回调访问已删除对象。
-        self._workers = [w for w in self._workers if worker_running(w)]
+        if self._shutdown_pending():
+            self._set_status("正在退出，等待后台任务保存并结束…", "info", 0)
+            self.setEnabled(False)
+            self._shutdown_timer = QTimer(self)
+            self._shutdown_timer.setInterval(50)
+            self._shutdown_timer.timeout.connect(self._poll_shutdown)
+            self._shutdown_timer.start()
+            event.ignore()
+            return
         tray = getattr(self, "_tray", None)
         if tray is not None:
             tray.hide()
         event.accept()
+        if self._force_quit:
+            QTimer.singleShot(0, QApplication.instance().quit)
+
+    def _shutdown_pending(self):
+        workers = list(self._workers)
+        workers.append(getattr(self, "net_sampler", None))
+        return any(worker_running(worker) for worker in workers)
+
+    def _poll_shutdown(self):
+        if not self._shutdown_pending():
+            self._shutdown_timer.stop()
+            self.close()
 
 
     def _switch_page(self, page_key):

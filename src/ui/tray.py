@@ -79,9 +79,6 @@ class AppTray(QObject):
     def quit(self):
         self.window._force_quit = True
         self.window.close()
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
 
     def hide(self):
         if self._tray is not None:
